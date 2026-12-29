@@ -1,0 +1,9 @@
+[package]
+name = "ar9271-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+log.workspace = true
+nusb.workspace = true
