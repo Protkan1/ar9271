@@ -26,6 +26,8 @@ pub const WORDS: usize = 188;
 
 const VERSION_MAJOR: u16 = 0xe;
 const HEADER_WORDS: usize = 16;
+const MODAL_START: usize = 52;
+const MODAL_LEN: usize = 68;
 
 const CAP_2GHZ: u8 = 0x02;
 /// Set when 802.11n is *disabled*.
@@ -116,12 +118,117 @@ impl Eeprom {
         Mac(self.bytes[12..18].try_into().unwrap())
     }
 
+    pub fn high_power(&self) -> bool {
+        self.bytes[31] == 1
+    }
+
+    pub fn modal(&self) -> Modal {
+        Modal(self.bytes[MODAL_START..][..MODAL_LEN].try_into().unwrap())
+    }
+
     pub fn rx_mask(&self) -> u8 {
         self.bytes[18]
     }
 
     pub fn tx_mask(&self) -> u8 {
         self.bytes[19]
+    }
+}
+
+/// Analog settings of the 2.4 GHz radio (`ar9285_modal_eep_header`).
+#[derive(Debug, Clone)]
+pub struct Modal([u8; MODAL_LEN]);
+
+impl Modal {
+    fn u16(&self, at: usize) -> u32 {
+        u16::from_le_bytes([self.0[at], self.0[at + 1]]).into()
+    }
+
+    fn u32(&self, at: usize) -> u32 {
+        self.u16(at) | self.u16(at + 2) << 16
+    }
+
+    pub fn ant_ctrl_chain(&self) -> u32 {
+        self.u32(0)
+    }
+    pub fn ant_ctrl_common(&self) -> u32 {
+        self.u32(4)
+    }
+    pub fn switch_settling(&self) -> u32 {
+        self.0[9].into()
+    }
+    pub fn tx_rx_atten(&self) -> u32 {
+        self.0[10].into()
+    }
+    pub fn rx_tx_margin(&self) -> u32 {
+        self.0[11].into()
+    }
+    pub fn adc_desired_size(&self) -> u32 {
+        self.0[12].into()
+    }
+    pub fn tx_end_to_xpa_off(&self) -> u32 {
+        self.0[15].into()
+    }
+    pub fn tx_end_to_rx_on(&self) -> u32 {
+        self.0[16].into()
+    }
+    pub fn tx_frame_to_xpa_on(&self) -> u32 {
+        self.0[17].into()
+    }
+    pub fn thresh62(&self) -> u32 {
+        self.0[18].into()
+    }
+    pub fn iq_cal_i(&self) -> u32 {
+        self.0[22].into()
+    }
+    pub fn iq_cal_q(&self) -> u32 {
+        self.0[23].into()
+    }
+    pub fn tx_frame_to_data_start(&self) -> u32 {
+        self.0[28].into()
+    }
+    pub fn tx_frame_to_pa_on(&self) -> u32 {
+        self.0[29].into()
+    }
+    pub fn bsw_atten(&self) -> u32 {
+        self.0[31].into()
+    }
+    pub fn bsw_margin(&self) -> u32 {
+        self.0[32].into()
+    }
+    pub fn xatten2_db(&self) -> u32 {
+        self.0[34].into()
+    }
+    pub fn xatten2_margin(&self) -> u32 {
+        self.0[35].into()
+    }
+    pub fn version(&self) -> u32 {
+        self.0[37].into()
+    }
+    pub fn ob_234(&self) -> u32 {
+        self.u16(38)
+    }
+    pub fn db1_234(&self) -> u32 {
+        self.u16(40)
+    }
+
+    /// Output stage bias: OB for CCK, PSK and QAM, then DB1 and DB2.
+    pub fn bias(&self) -> ([u32; 3], u32, u32) {
+        let [ob, db1, db2] = [25, 26, 36].map(|i| u32::from(self.0[i]));
+        match self.version() {
+            0 => ([ob; 3], db1, db1),
+            v => {
+                let (cck, psk) = (ob & 0xf, ob >> 4);
+                let qam = if v >= 2 { self.ob_234() & 0xf } else { psk };
+                ([cck, psk, qam], db1 & 0xf, db2 & 0xf)
+            }
+        }
+    }
+
+    /// Whether any interfering frequency is listed.
+    pub fn has_spurs(&self) -> bool {
+        const NONE: u32 = 0x8000;
+        self.u16(48) != NONE
     }
 }
 

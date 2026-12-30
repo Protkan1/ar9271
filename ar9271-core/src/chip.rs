@@ -30,6 +30,8 @@ pub trait Transport {
     fn send(&mut self, frame: &[u8]) -> Result<(), Error>;
     /// Next (endpoint, payload), or `None` once the deadline has passed.
     fn receive(&mut self, deadline: Instant) -> Result<Option<(u8, Vec<u8>)>, Error>;
+    /// Next piece of the receive stream, or `None` once the deadline has passed.
+    fn receive_data(&mut self, deadline: Instant) -> Result<Option<Vec<u8>>, Error>;
 }
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -128,7 +130,12 @@ impl<T: Transport> Chip<T> {
     }
 
     /// Sends a WMI command and returns the body of its reply.
-    fn command(&mut self, id: u16, body: &[u8], what: &'static str) -> Result<Vec<u8>, Error> {
+    pub(crate) fn command(
+        &mut self,
+        id: u16,
+        body: &[u8],
+        what: &'static str,
+    ) -> Result<Vec<u8>, Error> {
         self.sequence = self.sequence.wrapping_add(1);
         let [i0, i1] = id.to_be_bytes();
         let [s0, s1] = self.sequence.to_be_bytes();
@@ -179,7 +186,7 @@ impl<T: Transport> Chip<T> {
         Ok(())
     }
 
-    fn poll(
+    pub(crate) fn poll(
         &mut self,
         address: u32,
         mask: u32,
@@ -223,7 +230,15 @@ impl<T: Transport> Chip<T> {
         sleep(Duration::from_micros(2));
         self.write(&[(AR_RC, 0), (AR_RTC_RESET, 1)])?;
         self.poll(AR_RTC_STATUS, AR_RTC_STATUS_M, AR_RTC_STATUS_ON, "RTC wake")?;
+        self.reset_mac()?;
 
+        let id1 = self.read(AR_STA_ID1)?;
+        self.write(&[(AR_STA_ID1, id1 & !AR_STA_ID1_PWR_SAV)])
+    }
+
+    /// Warm reset of the MAC and baseband.
+    pub(crate) fn reset_mac(&mut self) -> Result<(), Error> {
+        const WAKE: u32 = AR_RTC_FORCE_WAKE_EN | AR_RTC_FORCE_WAKE_ON_INT;
         self.write(&[(AR_RTC_FORCE_WAKE, WAKE)])?;
         if self.read(AR_INTR_SYNC_CAUSE)? & AR_INTR_SYNC_TIMEOUTS != 0 {
             self.write(&[(AR_INTR_SYNC_ENABLE, 0), (AR_RC, AR_RC_HOSTIF | AR_RC_AHB)])?;
@@ -239,10 +254,11 @@ impl<T: Transport> Chip<T> {
             0,
             "MAC reset",
         )?;
-        self.write(&[(AR_RC, 0)])?;
+        self.write(&[(AR_RC, 0)])
+    }
 
-        let id1 = self.read(AR_STA_ID1)?;
-        self.write(&[(AR_STA_ID1, id1 & !AR_STA_ID1_PWR_SAV)])
+    pub fn receive_data(&mut self, deadline: Instant) -> Result<Option<Vec<u8>>, Error> {
+        self.transport.receive_data(deadline)
     }
 
     pub fn read_eeprom(&mut self) -> Result<Eeprom, Error> {
@@ -447,6 +463,10 @@ mod tests {
 
         fn receive(&mut self, _: Instant) -> Result<Option<(u8, Vec<u8>)>, Error> {
             Ok(self.replies.pop_front())
+        }
+
+        fn receive_data(&mut self, _: Instant) -> Result<Option<Vec<u8>>, Error> {
+            Ok(None)
         }
     }
 

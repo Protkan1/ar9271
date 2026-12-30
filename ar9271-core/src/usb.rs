@@ -53,6 +53,10 @@ const INTERFACE_TIMEOUT: Duration = Duration::from_secs(2);
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_POLL: Duration = Duration::from_millis(500);
 const REG_IN_READS: usize = 4;
+/// One packet, so that every message ends a read.
+const REG_IN_READ_LEN: usize = 64;
+const WLAN_READS: usize = 8;
+const WLAN_READ_LEN: usize = 16 * 1024;
 
 #[derive(Debug)]
 pub enum Error {
@@ -140,10 +144,9 @@ impl<Dir: nusb::transfer::EndpointDirection> Pipe<Dir> {
 }
 
 impl Pipe<In> {
-    /// Keeps `count` single-packet reads queued.
-    fn fill(&mut self, count: usize) {
+    /// Keeps `count` reads of `len` bytes queued.
+    fn fill(&mut self, count: usize, len: usize) {
         on_pipe!(self, ep => while ep.pending() < count {
-            let len = ep.max_packet_size();
             ep.submit(Buffer::new(len));
         })
     }
@@ -165,6 +168,7 @@ pub struct Adapter {
     device: Device,
     iface: Interface,
     reg_in: Pipe<In>,
+    wlan_in: Pipe<In>,
     reg_out: Pipe<Out>,
 }
 
@@ -242,18 +246,18 @@ impl Adapter {
         if reselect && let Err(e) = iface.set_alt_setting(0).wait() {
             log::warn!("could not reselect the interface: {e}");
         }
-        for address in [EP_WLAN_TX, EP_WLAN_RX] {
-            iface
-                .descriptor()
-                .and_then(|d| d.endpoints().find(|e| e.address() == address))
-                .ok_or(Error::MissingEndpoint(address))?;
-        }
+        iface
+            .descriptor()
+            .and_then(|d| d.endpoints().find(|e| e.address() == EP_WLAN_TX))
+            .ok_or(Error::MissingEndpoint(EP_WLAN_TX))?;
         let reg_in = Pipe::open(&iface, EP_REG_IN)?;
+        let wlan_in = Pipe::open(&iface, EP_WLAN_RX)?;
         let reg_out = Pipe::open(&iface, EP_REG_OUT)?;
         Ok(Adapter {
             device,
             iface,
             reg_in,
+            wlan_in,
             reg_out,
         })
     }
@@ -292,7 +296,7 @@ impl Adapter {
                 .map_err(|e| Error::Transfer("download firmware", e))?;
         }
         // Queue the reads first: READY is sent only once.
-        self.reg_in.fill(REG_IN_READS);
+        self.reg_in.fill(REG_IN_READS, REG_IN_READ_LEN);
         self.vendor_out(firmware::REQ_DOWNLOAD_COMPLETE, firmware::ENTRY_VALUE, &[])
             .map_err(|e| Error::Transfer("start firmware", e))?;
         self.wait_ready()
@@ -363,9 +367,20 @@ impl Transport for Adapter {
             .map_err(|e| Error::Transfer("write REG OUT", e))
     }
 
+    fn receive_data(&mut self, deadline: Instant) -> Result<Option<Vec<u8>>, Error> {
+        self.wlan_in.fill(WLAN_READS, WLAN_READ_LEN);
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Some(done) = self.wlan_in.wait(left) else {
+            return Ok(None);
+        };
+        done.status
+            .map_err(|e| Error::Transfer("read WLAN RX", e))?;
+        Ok(Some(done.buffer[..done.actual_len].to_vec()))
+    }
+
     fn receive(&mut self, deadline: Instant) -> Result<Option<(u8, Vec<u8>)>, Error> {
         loop {
-            self.reg_in.fill(REG_IN_READS);
+            self.reg_in.fill(REG_IN_READS, REG_IN_READ_LEN);
             let left = deadline.saturating_duration_since(Instant::now());
             let Some(done) = self.reg_in.wait(left) else {
                 return Ok(None);

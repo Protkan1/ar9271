@@ -1,14 +1,20 @@
 # İlerleme
 
 ## Durum
-- **Aşama 0: Windows'ta geçti (30.12.2026).** READY: credits=33, credit_size=320, max_endpoints=22. macOS'ta ilk deneme: aygıt izinsiz açılıyor, ama arabirim yok (aşağıda).
-- **Aşama 1: Windows'ta geçti (30.12.2026).** Üç soğuk açılışta aynı EEPROM ve MAC okundu; sağlama doğru, çip AR9271 rev 1. 15 birim testi geçiyor.
-- Sırada: Aşama 0-1'in Mac'te denenmesi, sonra Aşama 2.
+- **Aşama 0 ve 1: Windows'ta ve macOS'ta geçti (30.12.2026).** Üç soğuk açılışta aynı EEPROM ve MAC okundu. macOS `sudo` istemiyor.
+- **Aşama 2: kod hazır, donanımda henüz çalıştırılmadı.** `ar9271 scan` telsizi açıyor, 1-13. kanalları dinleyip ağları listeliyor. Sadece dinliyor, yayın yapmıyor.
+
+## Aşama 2 nasıl doğrulandı
+- OpenBSD'nin C kodu ile bu kod aynı sahte çipte çalıştırıldı, register yazmaları karşılaştırıldı: açılış ve kanal değiştirmede 914 yazmadan 3'ü farklı.
+  - `0x985c` ve `0x9924`: OpenBSD burada 5 GHz değerlerini yazıyor, burada Linux'un 2.4 GHz değerleri var.
+  - `0x8344`: OpenBSD okuduğu değeri aynen geri yazıyor, gereksiz.
+- Dinleme tabloları OpenBSD ve Linux'ta birebir aynı. Normal güçlü gönderme kazancı tablosu farklı; Aşama 3'te seçilecek.
+- Eksik: gönderme gücü ayarı (Aşama 3) ve EEPROM'da parazit frekansı yazan adaptörler için önlem (uyarı veriyor).
 
 ## Donanımda görülenler
 - Açılış ROM'unda `bcdDevice = 0x0108`, 1.4.0 firmware çalışırken `0xffff`.
 - REG uçları (0x83, 0x04) Interrupt, 64 bayt. WLAN uçları (0x01, 0x82) Bulk, 512 bayt.
-- macOS sürücüsüz aygıtı kendiliğinden yapılandırmıyor; `claim_interface` "interface not found" veriyor. Aygıt yine de bir yapılandırma bildirebiliyor, o cevaba güvenilmez. Kod artık arabirim yoksa yapılandırmayı kendisi seçiyor (donanımda doğrulanacak).
+- macOS sürücüsüz aygıtı kendiliğinden yapılandırmıyor; `claim_interface` "interface not found" veriyor. Aygıt yine de bir yapılandırma bildirebiliyor, o cevaba güvenilmez. Kod artık arabirim yoksa yapılandırmayı kendisi seçiyor (macOS'ta doğrulandı).
 
 ## Kaynaklardan doğrulananlar
 - Yükleme `0x30`, 4096 bayt, `0x501000`; bitirme `0x31`, `0x903000`; uç noktalar 1/2/3/4 (Linux `hif_usb.h`, OpenBSD `if_athn_usb.c`).

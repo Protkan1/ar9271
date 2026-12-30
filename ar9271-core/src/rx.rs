@@ -1,0 +1,319 @@
+// Protocol constants and message layouts derived from OpenBSD
+// sys/dev/usb/if_athn_usb.{c,h}, under this licence:
+//
+// Copyright (c) 2011 Damien Bergamini <damien.bergamini@free.fr>
+// Copyright (c) 2018 Stefan Sperling <stsp@openbsd.org>
+//
+// Permission to use, copy, modify, and distribute this software for any
+// purpose with or without fee is hereby granted, provided that the above
+// copyright notice and this permission notice appear in all copies.
+//
+// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+//! Received frames: the USB stream, the firmware's status header, beacons.
+
+use crate::eeprom::Mac;
+use crate::htc::{self, Message};
+
+const STREAM_TAG: u16 = 0x4e00;
+const STREAM_HEADER: usize = 4;
+/// Larger lengths can only be a stream that lost its framing.
+const MAX_PACKET: usize = 4096;
+const STATUS_LEN: usize = 40;
+const FCS_LEN: usize = 4;
+/// The firmware reports signal strength relative to this, in dBm.
+const NOISE_FLOOR: i32 = -95;
+
+/// Cuts the bulk stream into packets, which may span transfers.
+#[derive(Debug, Default)]
+pub struct Stream {
+    partial: Vec<u8>,
+    missing: usize,
+    padding: usize,
+}
+
+impl Stream {
+    /// Feeds one transfer and returns the packets it completes.
+    pub fn push(&mut self, mut data: &[u8]) -> Vec<Vec<u8>> {
+        let mut packets = Vec::new();
+        if self.missing > 0 {
+            let take = self.missing.min(data.len());
+            self.partial.extend(&data[..take]);
+            self.missing -= take;
+            if self.missing > 0 {
+                return packets;
+            }
+            packets.push(std::mem::take(&mut self.partial));
+            data = data.get(take + self.padding..).unwrap_or(&[]);
+        }
+        while data.len() >= STREAM_HEADER {
+            let len = usize::from(u16::from_le_bytes([data[0], data[1]]));
+            let tag = u16::from_le_bytes([data[2], data[3]]);
+            if tag != STREAM_TAG || len > MAX_PACKET {
+                log::warn!("lost the receive stream: {:02x?}", &data[..STREAM_HEADER]);
+                break;
+            }
+            data = &data[STREAM_HEADER..];
+            if len > data.len() {
+                self.partial = data.to_vec();
+                self.missing = len - data.len();
+                self.padding = len.next_multiple_of(4) - len;
+                break;
+            }
+            packets.push(data[..len].to_vec());
+            data = data.get(len.next_multiple_of(4)..).unwrap_or(&[]);
+        }
+        packets
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Received {
+    /// Nonzero for a damaged frame.
+    pub status: u8,
+    pub signal_dbm: i32,
+    /// 802.11 frame without checksum.
+    pub frame: Vec<u8>,
+}
+
+impl Received {
+    pub fn parse(packet: &[u8]) -> Option<Self> {
+        let Ok(Message::Frame(message)) = htc::parse(packet) else {
+            return None;
+        };
+        let (status, frame) = message.payload.split_at_checked(STATUS_LEN)?;
+        let len = usize::from(u16::from_be_bytes([status[8], status[9]]));
+        let frame = frame.get(..len.checked_sub(FCS_LEN)?)?;
+        Some(Received {
+            status: status[10],
+            signal_dbm: i32::from(status[12] as i8) + NOISE_FLOOR,
+            frame: frame.to_vec(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Security {
+    Open,
+    Wep,
+    Wpa,
+    Wpa2,
+    Wpa2Wpa3,
+    Wpa3,
+    Enterprise,
+}
+
+impl std::fmt::Display for Security {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(match self {
+            Security::Open => "open",
+            Security::Wep => "WEP",
+            Security::Wpa => "WPA",
+            Security::Wpa2 => "WPA2",
+            Security::Wpa2Wpa3 => "WPA2/WPA3",
+            Security::Wpa3 => "WPA3",
+            Security::Enterprise => "Enterprise",
+        })
+    }
+}
+
+/// What a beacon or probe response says about its network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Beacon {
+    pub bssid: Mac,
+    /// Empty for a hidden network.
+    pub ssid: Vec<u8>,
+    pub channel: Option<u8>,
+    pub security: Security,
+}
+
+impl Beacon {
+    pub fn parse(frame: &[u8]) -> Option<Self> {
+        const FIXED: usize = 24 + 12;
+        const PRIVACY: u8 = 0x10;
+        if !matches!(frame.first()?, 0x80 | 0x50) || frame.len() < FIXED {
+            return None;
+        }
+        let mut beacon = Beacon {
+            bssid: Mac(frame[16..22].try_into().unwrap()),
+            ssid: Vec::new(),
+            channel: None,
+            security: if frame[34] & PRIVACY != 0 {
+                Security::Wep
+            } else {
+                Security::Open
+            },
+        };
+        let mut rsn = None;
+        let mut rest = &frame[FIXED..];
+        while let [id, len, tail @ ..] = rest {
+            let Some((body, next)) = tail.split_at_checked(usize::from(*len)) else {
+                break;
+            };
+            rest = next;
+            match (id, body) {
+                (0, ssid) if ssid.iter().any(|b| *b != 0) => beacon.ssid = ssid.to_vec(),
+                (3, [channel]) => beacon.channel = Some(*channel),
+                (61, [channel, ..]) if beacon.channel.is_none() => beacon.channel = Some(*channel),
+                (48, _) => rsn = Some(rsn_security(body)),
+                (221, [0x00, 0x50, 0xf2, 0x01, ..]) => beacon.security = Security::Wpa,
+                _ => {}
+            }
+        }
+        if let Some(security) = rsn {
+            beacon.security = security;
+        }
+        Some(beacon)
+    }
+
+    /// The name as text; control characters are escaped, since anyone can
+    /// broadcast anything.
+    pub fn name(&self) -> String {
+        let text = String::from_utf8_lossy(&self.ssid);
+        text.chars()
+            .flat_map(|c| {
+                let escaped = c.is_control().then(|| c.escape_unicode());
+                let plain = escaped.is_none().then_some(c);
+                escaped.into_iter().flatten().chain(plain)
+            })
+            .collect()
+    }
+}
+
+/// Security from an RSN element, by its key management suites.
+fn rsn_security(body: &[u8]) -> Security {
+    let suites = || {
+        let ciphers = usize::from(u16::from_le_bytes([*body.get(6)?, *body.get(7)?]));
+        let at = 8 + 4 * ciphers;
+        let count = usize::from(u16::from_le_bytes([*body.get(at)?, *body.get(at + 1)?]));
+        body.get(at + 2..at + 2 + 4 * count)
+    };
+    let (mut psk, mut sae) = (false, false);
+    for suite in suites().unwrap_or(&[]).as_chunks::<4>().0 {
+        match suite {
+            [0x00, 0x0f, 0xac, 2 | 4 | 6] => psk = true,
+            [0x00, 0x0f, 0xac, 8 | 9 | 24 | 25] => sae = true,
+            _ => {}
+        }
+    }
+    match (psk, sae) {
+        (true, true) => Security::Wpa2Wpa3,
+        (true, false) => Security::Wpa2,
+        (false, true) => Security::Wpa3,
+        (false, false) => Security::Enterprise,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream_packet(body: &[u8]) -> Vec<u8> {
+        let mut out = (body.len() as u16).to_le_bytes().to_vec();
+        out.extend(STREAM_TAG.to_le_bytes());
+        out.extend(body);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out
+    }
+
+    #[test]
+    fn stream_survives_any_split() {
+        let bodies: Vec<Vec<u8>> = [1, 2, 3, 4, 0, 57, 300]
+            .iter()
+            .map(|n| (0..*n).map(|i| i as u8).collect())
+            .collect();
+        let all: Vec<u8> = bodies.iter().flat_map(|b| stream_packet(b)).collect();
+        assert_eq!(Stream::default().push(&all), bodies);
+
+        // The firmware only splits inside a packet.
+        let mut at = 0;
+        for body in &bodies {
+            for cut in at + STREAM_HEADER + 1..at + STREAM_HEADER + body.len() {
+                let mut stream = Stream::default();
+                let mut got = stream.push(&all[..cut]);
+                got.extend(stream.push(&all[cut..]));
+                assert_eq!(got, bodies, "cut at {cut}");
+            }
+            at += stream_packet(body).len();
+        }
+    }
+
+    #[test]
+    fn stream_recovers_after_garbage() {
+        let mut stream = Stream::default();
+        assert!(stream.push(&[1, 0, 0xde, 0xad, 9, 9, 9, 9]).is_empty());
+        assert_eq!(stream.push(&stream_packet(b"ok")), [b"ok".to_vec()]);
+    }
+
+    fn beacon(elements: &[u8], privacy: bool) -> Vec<u8> {
+        let mut f = vec![0x80, 0];
+        f.extend([0; 2]);
+        f.extend([0xff; 6]);
+        f.extend([2, 0, 0, 0, 0, 1]);
+        f.extend([2, 0, 0, 0, 0, 2]);
+        f.extend([0; 2]);
+        f.extend([0; 8]);
+        f.extend([100, 0, if privacy { 0x11 } else { 0x01 }, 0]);
+        f.extend(elements);
+        f
+    }
+
+    const RSN_PSK: [u8; 22] = [
+        48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0,
+    ];
+
+    #[test]
+    fn beacon_fields() {
+        let mut elements = b"\x00\x04test\x03\x01\x06".to_vec();
+        elements.extend(RSN_PSK);
+        let b = Beacon::parse(&beacon(&elements, true)).unwrap();
+        assert_eq!(b.name(), "test");
+        assert_eq!(b.bssid, Mac([2, 0, 0, 0, 0, 2]));
+        assert_eq!((b.channel, b.security), (Some(6), Security::Wpa2));
+
+        let mut sae = RSN_PSK;
+        sae[19] = 8;
+        let b = Beacon::parse(&beacon(&sae, true)).unwrap();
+        assert_eq!((b.name().as_str(), b.security), ("", Security::Wpa3));
+
+        let b = Beacon::parse(&beacon(b"\x00\x03\0\0\0", false)).unwrap();
+        assert_eq!((b.ssid.len(), b.security), (0, Security::Open));
+    }
+
+    #[test]
+    fn hostile_beacons_do_not_panic() {
+        let b = Beacon::parse(&beacon(b"\x00\x05a\x1b[2J", true)).unwrap();
+        assert_eq!(b.name(), "a\\u{1b}[2J");
+        let mut elements = b"\x00\x04test".to_vec();
+        elements.extend(RSN_PSK);
+        let full = beacon(&elements, true);
+        for len in 0..full.len() {
+            let _ = Beacon::parse(&full[..len]);
+        }
+        for len in 0..RSN_PSK.len() - 2 {
+            rsn_security(&RSN_PSK[2..2 + len]);
+        }
+        rsn_security(&[0xff; 40]);
+    }
+
+    #[test]
+    fn status_header() {
+        let frame = beacon(b"\x00\x01x", false);
+        let mut payload = vec![0u8; STATUS_LEN];
+        payload[8..10].copy_from_slice(&((frame.len() + FCS_LEN) as u16).to_be_bytes());
+        payload[12] = 40;
+        payload.extend(&frame);
+        payload.extend([0xaa; FCS_LEN]);
+        let r = Received::parse(&htc::frame(3, &payload)).unwrap();
+        assert_eq!((r.status, r.signal_dbm), (0, -55));
+        assert_eq!(r.frame, frame);
+        payload.truncate(60);
+        assert_eq!(Received::parse(&htc::frame(3, &payload)), None);
+    }
+}

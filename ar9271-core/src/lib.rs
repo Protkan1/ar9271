@@ -4,4 +4,8 @@ pub mod chip;
 pub mod eeprom;
 pub mod firmware;
 pub mod htc;
+pub mod radio;
+mod regs;
+pub mod rx;
+mod tables;
 pub mod usb;
