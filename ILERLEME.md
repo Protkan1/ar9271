@@ -7,9 +7,10 @@
 - **Aşama 4: macOS'ta denendi, hız dışında geçti (30.12.2026).** Modeme 100 pingde %0 kayıp (4,3 ms), internete 50 pingde %0 kayıp, HTTP indirme çalıştı ama 0,6 Mbps (hedef 5).
   - Gönderme temiz: 911/911 onaylı, çoğu 54 Mbps. USB akışında kopma yok.
   - İlk tahmin (alma tarafında paket kaybı) yanlıştı: CCMP paket numaralarında hiç boşluk yok, firmware'de taşma yok.
-  - Asıl neden: modem bize neredeyse her şeyi 1 Mbps ile yolluyor (2861 kare; 6 Mbps 117). 24 Mbps ile gelen 17 karenin hepsi bozuk.
-  - Eksik bulundu: Linux ve OpenBSD alıcıda IQ kalibrasyonu yapıyor, bu kod yapmıyordu. Eklendi; hesap OpenBSD'nin C fonksiyonuyla karşılaştırıldı. Hızı düzeltip düzeltmediği donanımda henüz görülmedi.
-  - `ar9271 test` kalibrasyondan önce ve sonra havadaki veri karelerini hız hız sayıyor, indirmede modemin seçtiği hızları yazıyor.
+  - Asıl neden: modem bize yalnızca 1 Mbps ile yolluyor (543 sağlam, 1 bozuk; daha hızlısını denemiyor bile).
+  - Alıcı sağlam: ağdaki başka karelerden 24 Mbps ile gelen 67'nin 67'si temiz (IQ kalibrasyonu yapılmadan).
+  - IQ kalibrasyonu eklendi (hesap OpenBSD'nin C fonksiyonuyla aynı), hızı düzeltmedi. Sonrasında 24 Mbps'de 61 karenin 14'ü bozuktu; kalibrasyondan mı, bilinmiyor. Şimdilik kapalı.
+  - Şimdiki şüphe: ilişkilendirme isteği eksik. `ar9271 test` beş tanıtım biçimini sırayla deniyor: şimdiki, zorunlu hızlar işaretli, WMM, 802.11n, 802.11n + kalibrasyon. A-MSDU açılıyor, A-MPDU (blok onay) isteği reddediliyor.
 - Aşama 4 yığını Linux'un ağ yığınına karşı sanal ağ kartıyla denendi: DHCP, ping, DNS, HTTP; %0, %1 ve %5 paket kaybıyla.
 - `-v` günlüğü artık ekrana değil, bulunulan klasördeki `ar9271.log` dosyasına yazıyor.
 

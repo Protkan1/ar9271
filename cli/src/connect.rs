@@ -1,29 +1,29 @@
 //! Stage 3: joins a network and stays connected.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::io::{Write, stdin, stdout};
 use std::time::{Duration, Instant};
 
 use ar9271_core::chip::Chip;
 use ar9271_core::eeprom::Mac;
 use ar9271_core::radio;
-use ar9271_core::rx::{Received, Stream};
-use ar9271_core::station::{self, Station, StationError};
+use ar9271_core::station::{self, Offer, Station, StationError};
 use ar9271_core::usb::{Adapter, Error};
 use ar9271_core::wpa;
 
-use crate::speed::rate_name;
 use crate::{Heard, dhcp, listen, start};
 
 const CALIBRATION_TIMEOUT: Duration = Duration::from_secs(5);
-const SURVEY_TIME: Duration = Duration::from_secs(5);
 const GOAL: Duration = Duration::from_secs(10 * 60);
 const REPORT_INTERVAL: Duration = Duration::from_secs(30);
 /// Until the first answer; then only with every report.
 const DISCOVER_INTERVAL: Duration = Duration::from_secs(3);
 
 pub fn connect() -> Result<bool, Error> {
-    let Some((station, mac)) = join()? else {
+    let Some((network, key)) = pick()? else {
+        return Ok(false);
+    };
+    let Some((station, mac)) = join(&network, key, Offer::default(), false)? else {
         return Ok(false);
     };
     println!("10 dakika bekleniyor.");
@@ -32,8 +32,8 @@ pub fn connect() -> Result<bool, Error> {
     Ok(passed)
 }
 
-/// Lets the user pick a network and joins it. Failures are already told.
-pub fn join() -> Result<Option<(Station<Adapter>, Mac)>, Error> {
+/// Lets the user pick a network and asks for its password.
+pub fn pick() -> Result<Option<(Heard, [u8; 32])>, Error> {
     println!("Ağlar aranıyor...");
     let (mut chip, eeprom) = start(1)?;
     let mut list = listen(&mut chip, &eeprom)?;
@@ -49,17 +49,25 @@ pub fn join() -> Result<Option<(Station<Adapter>, Mac)>, Error> {
         return Ok(None);
     };
 
+    Ok(Some((network, master_key)))
+}
+
+/// Joins a network. Failures are already told.
+pub fn join(
+    network: &Heard,
+    master_key: [u8; 32],
+    offer: Offer,
+    calibrated: bool,
+) -> Result<Option<(Station<Adapter>, Mac)>, Error> {
     println!("Bağlanılıyor...");
     let (mut chip, eeprom) = start(network.channel)?;
     chip.tune(&eeprom, radio::frequency(network.channel).unwrap())?;
-    println!("Alıcı kalibrasyondan önce, ağdaki herkesten duyulan:");
-    survey(&mut chip)?;
-    calibrate(&mut chip)?;
-    println!("Kalibrasyondan sonra:");
-    survey(&mut chip)?;
+    if calibrated {
+        calibrate(&mut chip)?;
+    }
     let started = Instant::now();
     let mac = eeprom.mac();
-    let station = match Station::join(chip, mac, network.beacon, master_key) {
+    let station = match Station::join(chip, mac, network.beacon.clone(), master_key, offer) {
         Ok(station) => station,
         Err((e, chip)) => {
             log::error!("join: {e}, {:?}", chip.tx_counters());
@@ -91,39 +99,6 @@ fn calibrate(chip: &mut Chip<Adapter>) -> Result<(), Error> {
         }
     }
     println!("UYARI: alıcı kalibrasyonu bitmedi");
-    Ok(())
-}
-
-/// Counts everyone's data frames by rate, without looking inside.
-fn survey(chip: &mut Chip<Adapter>) -> Result<(), Error> {
-    let mut rates: BTreeMap<u8, (u32, u32)> = BTreeMap::new();
-    let mut stream = Stream::default();
-    chip.listen_to_all(true)?;
-    let deadline = Instant::now() + SURVEY_TIME;
-    while Instant::now() < deadline {
-        let Some(data) = chip.receive_data(deadline)? else {
-            break;
-        };
-        for rx in stream.push(&data).iter().filter_map(|p| Received::parse(p)) {
-            if rx.frame.first().is_none_or(|t| t & 0x0c != 0x08) {
-                continue;
-            }
-            let count = rates.entry(rx.rate).or_default();
-            if rx.damaged() {
-                count.1 += 1;
-            } else {
-                count.0 += 1;
-            }
-        }
-    }
-    chip.listen_to_all(false)?;
-    log::info!("survey: {rates:?}");
-    if rates.is_empty() {
-        println!("  hiç veri karesi yok");
-    }
-    for (code, (good, damaged)) in rates {
-        println!("  {} Mbps: {good} sağlam, {damaged} bozuk", rate_name(code));
-    }
     Ok(())
 }
 

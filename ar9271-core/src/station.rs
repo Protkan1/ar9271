@@ -41,9 +41,27 @@ const MANAGEMENT_HEADER: usize = 24;
 
 const CAPABILITY_ESS: u16 = 0x0001;
 const CAPABILITY_PRIVACY: u16 = 0x0010;
+const CAPABILITY_SHORT_PREAMBLE: u16 = 0x0020;
 const CAPABILITY_SHORT_SLOT: u16 = 0x0400;
 const SHORT_SLOT_US: u32 = 9;
 const CLOCK_MHZ: u32 = 44;
+
+const FC_ACTION: u8 = 0xd0;
+const BLOCK_ACK: u8 = 3;
+const ADDBA_REQUEST: u8 = 0;
+const ADDBA_RESPONSE: u8 = 1;
+const STATUS_DECLINED: u16 = 37;
+
+/// WMM information element, version 1, no power saving.
+const MULTIMEDIA: [u8; 7] = [0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00];
+/// 802.11n capabilities: 20 MHz, no power saving, MCS 0 to 7.
+const HIGH_THROUGHPUT: [u8; 26] = {
+    let mut b = [0; 26];
+    b[0] = 0x0c;
+    b[2] = 0x1b;
+    b[3] = 0xff;
+    b
+};
 
 const REASON_LEAVING: u16 = 3;
 const SNAP: [u8; 6] = [0xaa, 0xaa, 0x03, 0, 0, 0];
@@ -123,6 +141,17 @@ pub struct Counters {
     pub group_updates: u64,
 }
 
+/// What the association request says about us beyond the bare minimum.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Offer {
+    /// Marks the network's required rates, and allows short preambles.
+    pub basic_rates: bool,
+    /// Wi-Fi Multimedia, which 802.11n builds on.
+    pub multimedia: bool,
+    /// 802.11n, one stream of 20 MHz.
+    pub high_throughput: bool,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RateCounters {
     pub good: u32,
@@ -135,6 +164,7 @@ pub struct Station<T> {
     chip: Chip<T>,
     own: Mac,
     network: Beacon,
+    offer: Offer,
     stream: Stream,
     supplicant: Supplicant,
     /// Handshake messages answered.
@@ -194,6 +224,7 @@ impl<T: Transport> Station<T> {
         own: Mac,
         network: Beacon,
         master_key: [u8; 32],
+        offer: Offer,
     ) -> Result<Self, (StationError, Chip<T>)> {
         if let Err(e) = check(&network) {
             return Err((e, chip));
@@ -204,6 +235,7 @@ impl<T: Transport> Station<T> {
             chip,
             own,
             network,
+            offer,
             stream: Stream::default(),
             answers: 0,
             tx_key: None,
@@ -290,7 +322,11 @@ impl<T: Transport> Station<T> {
     fn association_request(&self, rates: &[u8]) -> Vec<u8> {
         const LISTEN_INTERVAL: u16 = 10;
         let mut capabilities = CAPABILITY_ESS | CAPABILITY_PRIVACY;
-        capabilities |= self.network.capabilities & CAPABILITY_SHORT_SLOT;
+        let mut wanted = CAPABILITY_SHORT_SLOT;
+        if self.offer.basic_rates {
+            wanted |= CAPABILITY_SHORT_PREAMBLE;
+        }
+        capabilities |= self.network.capabilities & wanted;
         let mut out = capabilities.to_le_bytes().to_vec();
         out.extend(LISTEN_INTERVAL.to_le_bytes());
         let mut element = |id: u8, body: &[u8]| {
@@ -298,12 +334,27 @@ impl<T: Transport> Station<T> {
             out.extend(body);
         };
         element(0, &self.network.ssid);
+        let basic = |rate: &u8| {
+            let required = self.network.rates.contains(&(rate | BASIC));
+            if self.offer.basic_rates && required {
+                rate | BASIC
+            } else {
+                *rate
+            }
+        };
+        let rates: Vec<u8> = rates.iter().map(basic).collect();
         let (first, more) = rates.split_at(rates.len().min(8));
         element(1, first);
         if !more.is_empty() {
             element(50, more);
         }
         element(48, &RSN_BODY);
+        if self.offer.high_throughput {
+            element(45, &HIGH_THROUGHPUT);
+        }
+        if self.offer.multimedia {
+            element(221, &MULTIMEDIA);
+        }
         out
     }
 
@@ -427,6 +478,15 @@ impl<T: Transport> Station<T> {
         let to_us = frame[4..10] == self.own.0;
         let body = &frame[MANAGEMENT_HEADER..];
         match kind {
+            FC_ACTION if to_us => {
+                if let [BLOCK_ACK, ADDBA_REQUEST, token, p0, p1, t0, t1, ..] = *body {
+                    // Frames in bundles would need reordering.
+                    let [s0, s1] = STATUS_DECLINED.to_le_bytes();
+                    let reply = [BLOCK_ACK, ADDBA_RESPONSE, token, s0, s1, p0, p1, t0, t1];
+                    self.send_management(FC_ACTION, &reply)?;
+                }
+                Ok(None)
+            }
             FC_DEAUTH | FC_DISASSOC if to_us || frame[4] & 1 != 0 => {
                 Err(StationError::Disconnected {
                     reason: le16(body, 0).unwrap_or(0),
@@ -460,7 +520,7 @@ impl<T: Transport> Station<T> {
         // Never negotiated, and known ways to smuggle frames in.
         let fragment = frame[1] & MORE_FRAGMENTS != 0 || frame[22] & 0x0f != 0;
         let aggregate = frame[0] & QOS != 0 && frame[header_len - 2] & 0x80 != 0;
-        if fragment || aggregate {
+        if fragment || (aggregate && !self.offer.high_throughput) {
             log::debug!("ignoring a fragment or aggregate");
             return Ok(());
         }
@@ -510,6 +570,13 @@ impl<T: Transport> Station<T> {
             frame[header_len..].to_vec()
         };
 
+        if aggregate {
+            // Only 802.11n data, never the handshake or anything in the clear.
+            if protected && !group {
+                self.aggregate(&body);
+            }
+            return Ok(());
+        }
         let Some((ethertype, payload)) = body
             .strip_prefix(&SNAP)
             .and_then(|rest| rest.split_at_checked(2))
@@ -531,6 +598,33 @@ impl<T: Transport> Station<T> {
         self.inbox
             .push_back([&frame[4..10], &frame[16..22], ethertype, payload].concat());
         Ok(())
+    }
+
+    /// Several Ethernet frames in one. The flag that says so is not
+    /// authenticated, so an ordinary frame could be passed off as this; it
+    /// would start with a SNAP header (CVE-2020-24588).
+    fn aggregate(&mut self, mut body: &[u8]) {
+        if body.starts_with(&SNAP) {
+            log::warn!("dropped a forged aggregate");
+            return;
+        }
+        while let Some((header, rest)) = body.split_at_checked(ETHERNET_HEADER) {
+            let len = usize::from(u16::from_be_bytes([header[12], header[13]]));
+            let Some((part, _)) = rest.split_at_checked(len) else {
+                return;
+            };
+            if header[..6] == self.own.0
+                && header[6..12] != self.own.0
+                && let Some(rest) = part.strip_prefix(&SNAP)
+                && rest.len() >= 2
+                && rest[..2] != ETHERTYPE_EAPOL.to_be_bytes()
+            {
+                self.counters.received += 1;
+                self.inbox.push_back([&header[..12], rest].concat());
+            }
+            let used = (ETHERNET_HEADER + len).next_multiple_of(4);
+            body = body.get(used..).unwrap_or(&[]);
+        }
     }
 
     fn eapol(&mut self, message: &[u8], protected: bool) -> Result<(), StationError> {
@@ -669,6 +763,8 @@ mod tests {
         got: Vec<Vec<u8>>,
         last_beacon: Instant,
         beacons: bool,
+        full_offer: bool,
+        actions: Vec<Vec<u8>>,
     }
 
     impl FakeAp {
@@ -687,6 +783,8 @@ mod tests {
                 got: Vec::new(),
                 last_beacon: Instant::now(),
                 beacons: true,
+                full_offer: false,
+                actions: Vec::new(),
             }
         }
 
@@ -762,6 +860,13 @@ mod tests {
                     want.extend([1, 8, 2, 4, 11, 22, 12, 18, 24, 36]);
                     want.extend([50, 4, 48, 72, 96, 108, 48, 20]);
                     want.extend(RSN_BODY);
+                    if self.full_offer {
+                        want[12..16].copy_from_slice(&[0x82, 0x84, 0x8b, 0x96]);
+                        want.extend([45, 26]);
+                        want.extend(HIGH_THROUGHPUT);
+                        want.extend([221, 7]);
+                        want.extend(MULTIMEDIA);
+                    }
                     assert_eq!(body, want);
                     let status = if self.refuse { 17 } else { 0 };
                     self.management(FC_ASSOC_RESPONSE, &[0x11, 0x04, status, 0, 5, 0xc0]);
@@ -772,6 +877,7 @@ mod tests {
                 }
                 FC_DATA => self.heard_data(frame),
                 FC_DEAUTH => {}
+                FC_ACTION => self.actions.push(body.to_vec()),
                 other => panic!("frame type {other:#x}"),
             }
         }
@@ -870,7 +976,61 @@ mod tests {
     }
 
     fn join(ap: FakeAp) -> Result<Station<FakeAp>, StationError> {
-        Station::join(Chip::for_tests(ap), STA, network(), MASTER).map_err(|(e, _)| e)
+        join_with(ap, Offer::default())
+    }
+
+    fn join_with(ap: FakeAp, offer: Offer) -> Result<Station<FakeAp>, StationError> {
+        Station::join(Chip::for_tests(ap), STA, network(), MASTER, offer).map_err(|(e, _)| e)
+    }
+
+    #[test]
+    fn full_offer_and_aggregates() {
+        let mut ap = FakeAp::new(MASTER);
+        ap.full_offer = true;
+        let offer = Offer {
+            basic_rates: true,
+            multimedia: true,
+            high_throughput: true,
+        };
+        let mut station = join_with(ap, offer).unwrap();
+        let ap = &mut station.chip.transport;
+
+        // A request for block acknowledgement is declined.
+        ap.management(FC_ACTION, &[3, 0, 9, 2, 0x10, 0, 0, 0, 0]);
+
+        let part = |to: [u8; 6], data: &[u8]| {
+            let mut p = [&to[..], &HOST].concat();
+            p.extend(((SNAP.len() + 2 + data.len()) as u16).to_be_bytes());
+            p.extend(SNAP);
+            p.extend([0x08, 0x00]);
+            p.extend(data);
+            p.resize(p.len().next_multiple_of(4), 0);
+            p
+        };
+        let mut header = header([FC_DATA | QOS, FROM_DS], STA, AP, AP);
+        header.extend([0x80, 0]);
+        let body = [
+            part(STA.0, b"one"),
+            part([4; 6], b"no"),
+            part(STA.0, b"three"),
+        ]
+        .concat();
+        let frame = ap.keys.as_mut().unwrap().0.protect(&header, &body).unwrap();
+        ap.transmit(&frame);
+        // An ordinary frame passed off as an aggregate.
+        let body = [&SNAP[..], &[0x08, 0x00], &[0; 40]].concat();
+        let frame = ap.keys.as_mut().unwrap().0.protect(&header, &body).unwrap();
+        ap.transmit(&frame);
+
+        for data in [&b"one"[..], b"three"] {
+            let got = station.receive(soon()).unwrap().unwrap();
+            assert_eq!(got, [&STA.0, &HOST[..], &[0x08, 0x00], data].concat());
+        }
+        assert_eq!(station.receive(soon()).unwrap(), None);
+        assert_eq!(
+            station.chip.transport.actions,
+            [[3, 1, 9, 37, 0, 2, 0x10, 0, 0]]
+        );
     }
 
     fn soon() -> Instant {

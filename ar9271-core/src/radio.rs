@@ -758,17 +758,6 @@ impl<T: Transport> Chip<T> {
         Ok(true)
     }
 
-    /// Also receives frames meant for others, or stops doing so.
-    pub fn listen_to_all(&mut self, all: bool) -> Result<(), Error> {
-        self.modify(AR_RX_FILTER, |v| {
-            if all {
-                v | AR_RX_FILTER_PROM
-            } else {
-                v & !AR_RX_FILTER_PROM
-            }
-        })
-    }
-
     /// Measured noise floor in dBm, once its calibration has finished.
     pub fn noise_floor(&mut self) -> Result<Option<i32>, Error> {
         if self.read(AR_PHY_AGC_CONTROL)? & AR_PHY_AGC_CONTROL_NF != 0 {

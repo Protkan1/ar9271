@@ -199,15 +199,20 @@ impl<L: Link> Net<L> {
         }
         self.sockets.remove(handle);
         if let Some(lease) = &lease {
-            self.iface.update_ip_addrs(|a| {
-                a.clear();
-                let _ = a.push(IpCidr::Ipv4(lease.address));
-            });
-            if let Some(router) = lease.router {
-                let _ = self.iface.routes_mut().add_default_ipv4_route(router);
-            }
+            self.use_lease(lease);
         }
         Ok(lease)
+    }
+
+    /// Sets the interface up with an address from before.
+    pub fn use_lease(&mut self, lease: &Lease) {
+        self.iface.update_ip_addrs(|a| {
+            a.clear();
+            let _ = a.push(IpCidr::Ipv4(lease.address));
+        });
+        if let Some(router) = lease.router {
+            let _ = self.iface.routes_mut().add_default_ipv4_route(router);
+        }
     }
 
     pub fn ping(

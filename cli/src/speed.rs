@@ -3,12 +3,13 @@
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
-use ar9271_core::station::{Station, StationError};
+use ar9271_core::station::{Offer, Station, StationError};
 use ar9271_core::usb::{Adapter, Error};
 
-use crate::connect::{explain, finish, join};
-use crate::net::{HttpError, Link, Net, Ping};
+use crate::connect::{explain, finish, join, pick};
+use crate::net::{HttpError, Lease, Link, Net, Ping};
 
+const WARM_UP: Duration = Duration::from_secs(15);
 const PINGS: u16 = 100;
 const PING_INTERVAL: Duration = Duration::from_millis(100);
 const INTERNET: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
@@ -16,7 +17,6 @@ const DOWNLOAD_TIME: Duration = Duration::from_secs(10);
 const GOAL_MBPS: f64 = 5.0;
 /// A public test file that is served without TLS.
 const FILE: (&str, &str) = ("cachefly.cachefly.net", "/100mb.test");
-const DOWNLOADS: usize = 2;
 
 impl Link for Station<Adapter> {
     type Error = StationError;
@@ -30,80 +30,100 @@ impl Link for Station<Adapter> {
     }
 }
 
+/// Ways to introduce ourselves, from the least to the most. The access point
+/// picks its rate by this.
+const VARIANTS: [(&str, Offer, bool); 5] = [
+    ("A: şimdiki", offer(false, false, false), false),
+    (
+        "B: zorunlu hızlar işaretli",
+        offer(true, false, false),
+        false,
+    ),
+    ("C: B + WMM", offer(true, true, false), false),
+    ("D: C + 802.11n", offer(true, true, true), false),
+    ("E: D + alıcı kalibrasyonu", offer(true, true, true), true),
+];
+
+const fn offer(basic_rates: bool, multimedia: bool, high_throughput: bool) -> Offer {
+    Offer {
+        basic_rates,
+        multimedia,
+        high_throughput,
+    }
+}
+
 pub fn test() -> Result<bool, Error> {
-    let Some((station, mac)) = join()? else {
+    let Some((network, key)) = pick()? else {
         return Ok(false);
     };
-    let seed = station.seed();
-    let mut net = Net::new(station, mac.0, seed);
-    let passed = match run(&mut net) {
-        Ok(passed) => passed,
-        Err(e) => {
-            log::error!("connection lost: {e}");
-            println!("HATA: bağlantı koptu: {}", explain(&e));
-            false
-        }
-    };
-    let (c, tx) = (net.link().counters(), net.link().tx_counters());
-    log::info!("{c:?} {tx:?}");
-    println!(
-        "Telsiz: {} dBm, alınan {}, çözülemeyen {}, tekrar {}, gönderilen {} (onaylı {}, kayıp {})",
-        c.signal_dbm,
-        c.received,
-        c.undecryptable,
-        c.replayed,
-        tx.sent,
-        tx.acked,
-        tx.failed + tx.unknown
-    );
+    let mut lease = None;
+    let mut results = Vec::new();
+    for (name, offer, calibrated) in VARIANTS {
+        println!("\n--- {name}");
+        log::info!("variant {name}");
+        let Some((station, mac)) = join(&network, key, offer, calibrated)? else {
+            results.push((name, 0.0, false));
+            continue;
+        };
+        let seed = station.seed();
+        let mut net = Net::new(station, mac.0, seed);
+        let (speed, no_loss) = match run(&mut net, &mut lease) {
+            Ok(result) => result,
+            Err(e) => {
+                log::error!("connection lost: {e}");
+                println!("HATA: bağlantı koptu: {}", explain(&e));
+                (0.0, false)
+            }
+        };
+        log::info!("{:?} {:?}", net.link().counters(), net.link().tx_counters());
+        results.push((name, speed, no_loss));
+        finish(net.into_link().leave());
+    }
+
+    println!("\nSonuç:");
+    for (name, speed, no_loss) in &results {
+        let ping = if *no_loss { "%0 kayıp" } else { "kayıp var" };
+        println!("  {name}: {speed:.1} Mbps, ping {ping}");
+    }
+    let passed = results.iter().any(|(_, s, ok)| *ok && *s >= GOAL_MBPS);
     if passed {
         println!("AŞAMA 4 GEÇTİ");
     } else {
         println!("HATA: Aşama 4 geçmedi");
     }
-    finish(net.into_link().leave());
     Ok(passed)
 }
 
-fn run(net: &mut Net<Station<Adapter>>) -> Result<bool, StationError> {
-    let started = Instant::now();
-    let Some(lease) = net.configure()? else {
+/// Download speed, and whether every ping came back.
+fn run(
+    net: &mut Net<Station<Adapter>>,
+    lease: &mut Option<Lease>,
+) -> Result<(f64, bool), StationError> {
+    match lease {
+        Some(lease) => net.use_lease(lease),
+        None => *lease = net.configure()?,
+    }
+    let Some(lease) = lease else {
         println!("HATA: modem adres vermedi");
-        return Ok(false);
+        return Ok((0.0, false));
     };
-    println!(
-        "Adres alındı: {} ({} ms)",
-        lease.address,
-        started.elapsed().as_millis()
-    );
     let Some(router) = lease.router else {
         println!("HATA: modem ağ geçidi bildirmedi");
-        return Ok(false);
+        return Ok((0.0, false));
     };
-
-    // The first packet also has to find the peer's hardware address.
-    net.ping(router, 1, PING_INTERVAL)?;
-    let near = net.ping(router, PINGS, PING_INTERVAL)?;
-    show("modem", near);
-    let far = net.ping(INTERNET, PINGS / 2, PING_INTERVAL)?;
-    show("internet", far);
-
+    // The access point lets traffic through only after a while.
+    let started = Instant::now();
+    while net.ping(router, 1, PING_INTERVAL)?.received == 0 {
+        if started.elapsed() > WARM_UP {
+            println!("HATA: modem ping'e cevap vermiyor");
+            return Ok((0.0, false));
+        }
+    }
+    let ping = net.ping(router, PINGS, PING_INTERVAL)?;
+    show("modem", ping);
     let dns = lease.dns.first().copied().unwrap_or(INTERNET);
-    let mut best = 0f64;
-    // The access point may need the first one to find a good rate.
-    for _ in 0..DOWNLOADS {
-        best = best.max(measure(net, FILE.0, FILE.1, dns)?);
-    }
-
-    let no_loss = near.received == near.sent;
-    if !no_loss {
-        println!("Ping şartı tutmadı: modeme %0 kayıp gerekiyor");
-    }
-    let fast = best >= GOAL_MBPS;
-    if !fast {
-        println!("Hız şartı tutmadı: en az {GOAL_MBPS} Mbps gerekiyor");
-    }
-    Ok(no_loss && fast)
+    let speed = measure(net, FILE.0, FILE.1, dns)?;
+    Ok((speed, ping.received == ping.sent))
 }
 
 /// Downloads from one server and tells the speed and where frames got lost.
@@ -173,7 +193,7 @@ fn show(what: &str, p: Ping) {
 }
 
 /// Mbps of a hardware rate code.
-pub fn rate_name(code: u8) -> String {
+fn rate_name(code: u8) -> String {
     match code {
         0x1b => "1".into(),
         0x1a | 0x1e => "2".into(),

@@ -320,7 +320,6 @@ pub const AR_RX_FILTER_BCAST: u32 = 0x4;
 pub const AR_RX_FILTER_BEACON: u32 = 0x10;
 pub const AR_RX_FILTER_COMPR_BAR: u32 = 0x400;
 pub const AR_RX_FILTER_MCAST: u32 = 0x2;
-pub const AR_RX_FILTER_PROM: u32 = 0x20;
 pub const AR_RX_FILTER_UCAST: u32 = 0x1;
 pub const AR_SELFGEN_MASK: u32 = 0x832c;
 pub const AR_STA_ID0: u32 = 0x8000;
