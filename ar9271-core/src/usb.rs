@@ -49,6 +49,7 @@ const FW_BCD_DEVICE: u16 = 0xffff;
 
 const USB_TIMEOUT: Duration = Duration::from_secs(1);
 const READY_TIMEOUT: Duration = Duration::from_secs(3);
+const INTERFACE_TIMEOUT: Duration = Duration::from_secs(2);
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_POLL: Duration = Duration::from_millis(500);
 const REG_IN_READS: usize = 4;
@@ -177,29 +178,51 @@ fn find() -> Result<DeviceInfo, Error> {
 
 /// macOS leaves vendor-specific devices unconfigured when no driver matches,
 /// and publishes the interfaces shortly after the configuration is set.
+/// Claims interface 0, configuring the device first if that is needed.
+///
+/// macOS leaves a vendor-specific device without a driver unconfigured, and
+/// then has no interface to claim. The device itself may still report a
+/// configuration, so only the missing interface is a reliable sign.
 fn claim(device: &Device) -> Result<Interface, Error> {
-    let mut deadline = Instant::now();
-    if device.active_configuration().is_err() {
-        let value = device
-            .configurations()
-            .next()
-            .map_or(1, |c: ConfigurationDescriptor| c.configuration_value());
-        log::info!("device is unconfigured, selecting configuration {value}");
+    let missing = match device.claim_interface(0).wait() {
+        Err(e) if e.kind() == nusb::ErrorKind::NotFound => e,
+        result => return result.map_err(|e| Error::Usb("claim interface", e)),
+    };
+    let value = device
+        .configurations()
+        .next()
+        .map_or(1, |c: ConfigurationDescriptor| c.configuration_value());
+    log::info!(
+        "no interface, device reports configuration {:?}, selecting {value}",
         device
-            .set_configuration(value)
-            .wait()
-            .map_err(|e| Error::Usb("set configuration", e))?;
-        deadline += Duration::from_secs(2);
-    }
-    loop {
-        match device.claim_interface(0).wait() {
-            Ok(iface) => return Ok(iface),
-            Err(e) if e.kind() == nusb::ErrorKind::NotFound && Instant::now() < deadline => {
-                sleep(Duration::from_millis(50));
+            .active_configuration()
+            .map(|c| c.configuration_value())
+            .ok()
+    );
+
+    // Selecting the current value again may do nothing, so go through 0 if a
+    // plain selection does not help.
+    for sequence in [&[value][..], &[0, value]] {
+        for &v in sequence {
+            match device.set_configuration(v).wait() {
+                Ok(()) => log::info!("configuration {v} selected"),
+                Err(e) if v == 0 => log::warn!("could not deselect the configuration: {e}"),
+                Err(e) => return Err(Error::Usb("set configuration", e)),
             }
-            Err(e) => return Err(Error::Usb("claim interface", e)),
         }
+        // The interface shows up a moment later.
+        let deadline = Instant::now() + INTERFACE_TIMEOUT;
+        while Instant::now() < deadline {
+            match device.claim_interface(0).wait() {
+                Err(e) if e.kind() == nusb::ErrorKind::NotFound => {
+                    sleep(Duration::from_millis(50));
+                }
+                result => return result.map_err(|e| Error::Usb("claim interface", e)),
+            }
+        }
+        log::warn!("still no interface after {sequence:?}");
     }
+    Err(Error::Usb("claim interface", missing))
 }
 
 impl Adapter {
