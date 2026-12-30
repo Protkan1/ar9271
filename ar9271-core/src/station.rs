@@ -1,6 +1,6 @@
 //! Joining a WPA2-Personal network and exchanging Ethernet frames with it.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -113,6 +113,10 @@ pub struct Counters {
     pub signal_dbm: i32,
     /// Data frames delivered.
     pub received: u64,
+    /// Frames to us that the access point sent and that never arrived.
+    pub lost: u64,
+    /// Frames of any sender that failed their checksum.
+    pub damaged: u64,
     pub undecryptable: u64,
     pub replayed: u64,
     pub group_updates: u64,
@@ -132,6 +136,11 @@ pub struct Station<T> {
     last_beacon: Instant,
     inbox: VecDeque<Vec<u8>>,
     counters: Counters,
+    /// Good and damaged frames by hardware rate code.
+    rates: BTreeMap<u8, (u32, u32)>,
+    /// Losses already counted for the current pairwise key.
+    lost_before: u64,
+    started: Instant,
 }
 
 /// Rates both sides have, or `None` if the network requires others.
@@ -194,6 +203,9 @@ impl<T: Transport> Station<T> {
             last_beacon: Instant::now(),
             inbox: VecDeque::new(),
             counters: Counters::default(),
+            rates: BTreeMap::new(),
+            lost_before: 0,
+            started: Instant::now(),
         };
         match station.associate() {
             Ok(()) => Ok(station),
@@ -335,9 +347,17 @@ impl<T: Transport> Station<T> {
         let mut found = None;
         if let Some(data) = self.chip.receive_data(deadline.min(now + EVENT_INTERVAL))? {
             for packet in self.stream.push(&data) {
-                let Some(rx) = Received::parse(&packet).filter(|rx| !rx.damaged()) else {
+                let Some(rx) = Received::parse(&packet) else {
+                    log::warn!("unreadable packet of {} bytes", packet.len());
                     continue;
                 };
+                let rate = self.rates.entry(rx.rate).or_default();
+                if rx.damaged() {
+                    rate.1 += 1;
+                    self.counters.damaged += 1;
+                    continue;
+                }
+                rate.0 += 1;
                 if let Some(body) = self.handle(rx, wanted)? {
                     found = Some(body);
                 }
@@ -428,7 +448,22 @@ impl<T: Transport> Station<T> {
                 return Ok(());
             };
             match key.open(frame, header_len) {
-                Ok(body) => body,
+                Ok(body) => {
+                    if !group {
+                        let lost = key.lost();
+                        if lost > self.lost_before {
+                            log::debug!(
+                                "{} ms: {} lost before a frame of {} bytes",
+                                self.started.elapsed().as_millis(),
+                                lost - self.lost_before,
+                                frame.len()
+                            );
+                            self.counters.lost += lost - self.lost_before;
+                            self.lost_before = lost;
+                        }
+                    }
+                    body
+                }
                 Err(CcmpError::Replay) => {
                     self.counters.replayed += 1;
                     return Ok(());
@@ -494,6 +529,7 @@ impl<T: Transport> Station<T> {
         if let Some(key) = pairwise {
             self.tx_key = Some(TxKey::new(key, 0));
             self.rx_key = Some(RxKey::new(key, 0));
+            self.lost_before = 0;
         }
         if let Some(group) = group {
             let slot = &mut self.group_keys[usize::from(group.id)];
@@ -534,6 +570,15 @@ impl<T: Transport> Station<T> {
 
     pub fn counters(&self) -> Counters {
         self.counters
+    }
+
+    /// (hardware rate code, good, damaged) frames received.
+    pub fn rates(&self) -> impl Iterator<Item = (u8, u32, u32)> {
+        self.rates.iter().map(|(r, n)| (*r, n.0, n.1))
+    }
+
+    pub fn chip(&mut self) -> &mut Chip<T> {
+        &mut self.chip
     }
 
     pub fn tx_counters(&self) -> TxCounters {

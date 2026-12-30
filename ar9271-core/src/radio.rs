@@ -714,6 +714,13 @@ impl<T: Transport> Chip<T> {
         self.clear(AR_DIAG_SW, AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT)
     }
 
+    /// Makes the chip report received frames sooner: 250 us after the last
+    /// one and 700 us after the first, as Linux does on this chip, instead of
+    /// OpenBSD's 500 and 2000.
+    pub fn report_frames_sooner(&mut self) -> Result<(), Error> {
+        self.write(&[(AR_RIMT, AR_RIMT_FIRST.val(700) | AR_RIMT_LAST.val(250))])
+    }
+
     /// Measured noise floor in dBm, once its calibration has finished.
     pub fn noise_floor(&mut self) -> Result<Option<i32>, Error> {
         if self.read(AR_PHY_AGC_CONTROL)? & AR_PHY_AGC_CONTROL_NF != 0 {

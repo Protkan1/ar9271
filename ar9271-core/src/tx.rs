@@ -30,6 +30,8 @@ const WMI_NODE_CREATE: u16 = 0x010;
 const WMI_VAP_CREATE: u16 = 0x013;
 const WMI_RC_RATE_UPDATE: u16 = 0x017;
 const WMI_TARGET_IC_UPDATE: u16 = 0x018;
+const WMI_INT_STATS: u16 = 0x01c;
+const WMI_RX_STATS: u16 = 0x01e;
 const EVENT_FATAL: u16 = 0x1003;
 const EVENT_TX_TIMEOUT: u16 = 0x1004;
 const EVENT_TX_STATUS: u16 = 0x1007;
@@ -64,6 +66,21 @@ pub struct TxCounters {
     pub failed: u64,
     /// No status came back.
     pub unknown: u64,
+}
+
+/// The firmware's own receive statistics since its start.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FirmwareCounters {
+    pub rx_interrupts: u32,
+    /// The receive FIFO overflowed.
+    pub rx_overruns: u32,
+    /// The hardware ran out of receive buffers.
+    pub rx_out_of_buffers: u32,
+    /// The firmware had no memory for a new buffer.
+    pub rx_no_memory: u32,
+    /// Frames handed to USB, and those that USB finished.
+    pub rx_sent: u32,
+    pub rx_done: u32,
 }
 
 #[derive(Debug, Default)]
@@ -216,6 +233,29 @@ impl<T: Transport> Chip<T> {
             until = Instant::now();
         }
         Ok(any)
+    }
+
+    pub fn firmware_counters(&mut self) -> Result<FirmwareCounters, Error> {
+        const WHAT: &str = "firmware statistics";
+        let mut get = |id| -> Result<[u32; 3], Error> {
+            let body = self.command(id, &[], WHAT)?;
+            let words = body.as_chunks::<4>().0;
+            let word = |i: usize| words.get(i).map(|w| u32::from_be_bytes(*w));
+            match (word(0), word(1), word(2)) {
+                (Some(a), Some(b), Some(c)) => Ok([a, b, c]),
+                _ => Err(Error::BadReply(WHAT)),
+            }
+        };
+        let [rx_interrupts, rx_overruns, rx_out_of_buffers] = get(WMI_INT_STATS)?;
+        let [rx_no_memory, rx_sent, rx_done] = get(WMI_RX_STATS)?;
+        Ok(FirmwareCounters {
+            rx_interrupts,
+            rx_overruns,
+            rx_out_of_buffers,
+            rx_no_memory,
+            rx_sent,
+            rx_done,
+        })
     }
 
     pub fn tx_counters(&self) -> TxCounters {

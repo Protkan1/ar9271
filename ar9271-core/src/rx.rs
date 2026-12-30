@@ -78,6 +78,8 @@ pub struct Received {
     /// Error bits, see `damaged`.
     pub status: u8,
     pub signal_dbm: i32,
+    /// Hardware rate code.
+    pub rate: u8,
     /// 802.11 frame without checksum.
     pub frame: Vec<u8>,
 }
@@ -101,6 +103,7 @@ impl Received {
         Some(Received {
             status: status[10],
             signal_dbm: i32::from(status[12] as i8) + NOISE_FLOOR,
+            rate: status[20],
             frame: frame.to_vec(),
         })
     }

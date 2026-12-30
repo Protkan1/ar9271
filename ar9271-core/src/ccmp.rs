@@ -118,6 +118,8 @@ pub struct RxKey {
     key: [u8; KEY_LEN],
     /// Highest packet number accepted, per TID.
     last: [u64; 16],
+    highest: u64,
+    lost: u64,
 }
 
 impl RxKey {
@@ -126,7 +128,14 @@ impl RxKey {
         RxKey {
             key,
             last: [sequence; 16],
+            highest: sequence,
+            lost: 0,
         }
+    }
+
+    /// Packet numbers skipped so far: frames that were sent and never came.
+    pub fn lost(&self) -> u64 {
+        self.lost
     }
 
     pub fn same_key(&self, key: &[u8; KEY_LEN]) -> bool {
@@ -157,6 +166,10 @@ impl RxKey {
             )
             .map_err(|_| CcmpError::Integrity)?;
         *last = pn;
+        if pn > self.highest {
+            self.lost += pn - self.highest - 1;
+            self.highest = pn;
+        }
         Ok(body)
     }
 }
@@ -189,6 +202,21 @@ mod tests {
         let mut rx = RxKey::new(key, 0);
         assert_eq!(rx.open(&sealed, 24).unwrap(), plain);
         assert_eq!(rx.open(&sealed, 24), Err(CcmpError::Replay));
+    }
+
+    #[test]
+    fn skipped_numbers_are_counted() {
+        let mut header = [0; 24];
+        header[..2].copy_from_slice(&[0x08, 0x42]);
+        let mut tx = TxKey::new([1; 16], 0);
+        let mut rx = RxKey::new([1; 16], 0);
+        for i in 1..=10 {
+            let sealed = tx.protect(&header, b"x").unwrap();
+            if ![3, 4, 8].contains(&i) {
+                rx.open(&sealed, 24).unwrap();
+            }
+        }
+        assert_eq!(rx.lost(), 3);
     }
 
     #[test]

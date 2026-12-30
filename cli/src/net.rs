@@ -21,7 +21,7 @@ pub trait Link {
 
 const FRAME_LEN: usize = 1514;
 const DHCP_TIMEOUT: Duration = Duration::from_secs(20);
-const DISCOVER_RETRY: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(2);
+const DISCOVER_RETRY: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(5);
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
@@ -140,6 +140,10 @@ impl<L: Link> Net<L> {
 
     pub fn link(&self) -> &L {
         &self.link
+    }
+
+    pub fn link_mut(&mut self) -> &mut L {
+        &mut self.link
     }
 
     pub fn into_link(self) -> L {
