@@ -1,4 +1,8 @@
+mod connect;
+mod dhcp;
+
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -9,7 +13,10 @@ use ar9271_core::radio;
 use ar9271_core::rx::{Beacon, Received, Stream};
 use ar9271_core::usb::{Adapter, Error};
 
-const USAGE: &str = "Kullanım: ar9271 <probe|info|scan> [-v]";
+const USAGE: &str = "Kullanım: ar9271 <probe|info|scan|connect> [-v]";
+
+/// Written with `-v`, in the current directory.
+const LOG: &str = "ar9271.log";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -21,23 +28,32 @@ fn main() -> ExitCode {
             ["info", "-v"] => (info, true),
             ["scan"] => (scan, false),
             ["scan", "-v"] => (scan, true),
+            ["connect"] => (connect::connect, false),
+            ["connect", "-v"] => (connect::connect, true),
             _ => {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
             }
         };
     if verbose {
+        let log = match File::create(LOG) {
+            Ok(file) => file,
+            Err(e) => {
+                println!("HATA: {LOG} açılamadı: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
         env_logger::Builder::new()
             .filter_level(log::LevelFilter::Info)
             .filter_module("ar9271_core", log::LevelFilter::Debug)
-            // PowerShell shows stderr as errors.
-            .target(env_logger::Target::Stdout)
+            .target(env_logger::Target::Pipe(Box::new(log)))
             .init();
     }
     match command() {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
+            log::error!("{e}");
             println!("HATA: {e}");
             if matches!(e, Error::NotFound) {
                 println!("Adaptör takılı mı?");
@@ -122,25 +138,32 @@ fn info() -> Result<bool, Error> {
 /// Long enough for two beacons at the usual 102 ms interval.
 const DWELL: Duration = Duration::from_millis(300);
 
-/// Stage 2: listens on every channel and lists the networks heard.
-fn scan() -> Result<bool, Error> {
+/// A network and how well it is heard.
+struct Heard {
+    beacon: Beacon,
+    signal_dbm: i32,
+    channel: u8,
+}
+
+/// Opens the adapter and brings the radio up on a channel.
+fn start(channel: u8) -> Result<(Chip<Adapter>, Eeprom), Error> {
     let mut adapter = open_clean()?;
     adapter.boot(firmware::IMAGE)?;
     let mut chip = Chip::connect(adapter)?;
     chip.identify()?;
     chip.power_on()?;
     let eeprom = chip.read_eeprom()?;
+    chip.start_radio(&eeprom, radio::frequency(channel).unwrap())?;
+    Ok((chip, eeprom))
+}
 
-    let started = Instant::now();
-    chip.start_radio(&eeprom, radio::frequency(1).unwrap())?;
-    println!("Telsiz açıldı ({} ms)", started.elapsed().as_millis());
-
-    let mut networks: BTreeMap<[u8; 6], (Beacon, i32, u8)> = BTreeMap::new();
+/// Listens on every channel. Networks come strongest first.
+fn listen(chip: &mut Chip<Adapter>, eeprom: &Eeprom) -> Result<Vec<Heard>, Error> {
+    let mut networks: BTreeMap<[u8; 6], Heard> = BTreeMap::new();
     let mut stream = Stream::default();
-    let (mut good, mut damaged) = (0, 0);
     for channel in 1..=13 {
-        chip.tune(&eeprom, radio::frequency(channel).unwrap())?;
-        let (before_good, before_damaged) = (good, damaged);
+        chip.tune(eeprom, radio::frequency(channel).unwrap())?;
+        let (mut good, mut damaged) = (0, 0);
         let deadline = Instant::now() + DWELL;
         while let Some(data) = chip.receive_data(deadline)? {
             for packet in stream.push(&data) {
@@ -148,7 +171,7 @@ fn scan() -> Result<bool, Error> {
                     log::warn!("unreadable packet of {} bytes", packet.len());
                     continue;
                 };
-                if rx.status != 0 {
+                if rx.damaged() {
                     damaged += 1;
                     continue;
                 }
@@ -156,16 +179,15 @@ fn scan() -> Result<bool, Error> {
                 let Some(beacon) = Beacon::parse(&rx.frame) else {
                     continue;
                 };
-                // A strong network is also heard on neighbouring channels.
-                let on = beacon.channel.unwrap_or(channel);
-                let entry = networks
-                    .entry(beacon.bssid.0)
-                    .or_insert_with(|| (beacon.clone(), rx.signal_dbm, on));
-                if rx.signal_dbm > entry.1 {
-                    entry.1 = rx.signal_dbm;
-                }
-                if entry.0.ssid.is_empty() {
-                    entry.0.ssid = beacon.ssid;
+                let entry = networks.entry(beacon.bssid.0).or_insert_with(|| Heard {
+                    beacon: beacon.clone(),
+                    signal_dbm: rx.signal_dbm,
+                    // A strong network is also heard on neighbouring channels.
+                    channel: beacon.channel.unwrap_or(channel),
+                });
+                entry.signal_dbm = entry.signal_dbm.max(rx.signal_dbm);
+                if entry.beacon.ssid.is_empty() {
+                    entry.beacon.ssid = beacon.ssid;
                 }
             }
             if Instant::now() >= deadline {
@@ -176,24 +198,26 @@ fn scan() -> Result<bool, Error> {
             Some(dbm) => format!("{dbm} dBm"),
             None => "ölçülüyor".into(),
         };
-        println!(
-            "Kanal {channel:2}: {} sağlam, {} bozuk çerçeve, gürültü {floor}",
-            good - before_good,
-            damaged - before_damaged
-        );
+        println!("Kanal {channel:2}: {good} sağlam, {damaged} bozuk çerçeve, gürültü {floor}");
     }
-
     let mut list: Vec<_> = networks.into_values().collect();
-    list.sort_by_key(|(_, signal, _)| -signal);
+    list.sort_by_key(|n| -n.signal_dbm);
+    Ok(list)
+}
+
+/// Stage 2: lists the networks heard.
+fn scan() -> Result<bool, Error> {
+    let (mut chip, eeprom) = start(1)?;
+    let list = listen(&mut chip, &eeprom)?;
     if !list.is_empty() {
         println!("\n{:>9}  {:>5}  {:<10}  Ağ", "Sinyal", "Kanal", "Güvenlik");
     }
-    for (beacon, signal, channel) in &list {
-        let name = beacon.name();
+    for n in &list {
+        let name = n.beacon.name();
         let name = if name.is_empty() { "(gizli)" } else { &name };
         println!(
-            "{signal:>5} dBm  {channel:>5}  {:<10}  {name}",
-            beacon.security
+            "{:>5} dBm  {:>5}  {:<10}  {name}",
+            n.signal_dbm, n.channel, n.beacon.security
         );
     }
     println!();

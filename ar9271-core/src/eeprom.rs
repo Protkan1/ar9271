@@ -118,6 +118,10 @@ impl Eeprom {
         Mac(self.bytes[12..18].try_into().unwrap())
     }
 
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     pub fn high_power(&self) -> bool {
         self.bytes[31] == 1
     }
@@ -204,6 +208,13 @@ impl Modal {
     }
     pub fn version(&self) -> u32 {
         self.0[37].into()
+    }
+    /// Bit mask of the calibrated power detector gains.
+    pub fn xpd_gain(&self) -> u32 {
+        self.0[20].into()
+    }
+    pub fn pd_gain_overlap(&self) -> u32 {
+        self.0[24].into()
     }
     pub fn ob_234(&self) -> u32 {
         self.u16(38)

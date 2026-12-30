@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use crate::eeprom::{self, Eeprom};
 use crate::htc::{self, ConnectResponse};
+use crate::tx::TxState;
 use crate::usb::{EP_REG_IN, EP_REG_OUT, EP_WLAN_RX, EP_WLAN_TX, Error};
 
 /// Carries HTC frames to and from the firmware's register pipes.
@@ -30,6 +31,8 @@ pub trait Transport {
     fn send(&mut self, frame: &[u8]) -> Result<(), Error>;
     /// Next (endpoint, payload), or `None` once the deadline has passed.
     fn receive(&mut self, deadline: Instant) -> Result<Option<(u8, Vec<u8>)>, Error>;
+    /// Queues one packet for the air.
+    fn send_data(&mut self, packet: &[u8]) -> Result<(), Error>;
     /// Next piece of the receive stream, or `None` once the deadline has passed.
     fn receive_data(&mut self, deadline: Instant) -> Result<Option<Vec<u8>>, Error>;
 }
@@ -85,11 +88,12 @@ pub struct ChipId {
 }
 
 pub struct Chip<T> {
-    transport: T,
-    wmi_endpoint: u8,
+    pub(crate) transport: T,
+    pub(crate) wmi_endpoint: u8,
     /// Endpoints of `DATA_SERVICES`, in the same order.
     data_endpoints: [u8; DATA_SERVICES.len()],
     sequence: u16,
+    pub(crate) tx: TxState,
 }
 
 impl<T: Transport> Chip<T> {
@@ -115,6 +119,7 @@ impl<T: Transport> Chip<T> {
             wmi_endpoint,
             data_endpoints,
             sequence: 0,
+            tx: TxState::default(),
         })
     }
 
@@ -123,6 +128,18 @@ impl<T: Transport> Chip<T> {
     pub fn cold_reset(mut self) -> Result<T, Error> {
         cold_reset(&mut self.transport, self.wmi_endpoint)?;
         Ok(self.transport)
+    }
+
+    /// A chip whose services are already connected.
+    #[cfg(test)]
+    pub(crate) fn for_tests(transport: T) -> Self {
+        Chip {
+            transport,
+            wmi_endpoint: 1,
+            data_endpoints: [2, 3, 4, 5, 6, 7, 8, 9],
+            sequence: 0,
+            tx: TxState::default(),
+        }
     }
 
     pub fn data_endpoints(&self) -> &[u8] {
@@ -151,7 +168,11 @@ impl<T: Transport> Chip<T> {
             let event = payload
                 .get(..2)
                 .is_some_and(|b| u16::from_be_bytes([b[0], b[1]]) & WMI_EVENT != 0);
-            log::debug!("ignoring message on endpoint {endpoint}, event={event}");
+            if endpoint == self.wmi_endpoint && event {
+                self.tx.event(&payload);
+            } else {
+                log::debug!("ignoring message on endpoint {endpoint}");
+            }
         }
         Err(Error::NoReply(what))
     }
@@ -463,6 +484,10 @@ mod tests {
 
         fn receive(&mut self, _: Instant) -> Result<Option<(u8, Vec<u8>)>, Error> {
             Ok(self.replies.pop_front())
+        }
+
+        fn send_data(&mut self, _: &[u8]) -> Result<(), Error> {
+            panic!("nothing should be sent yet")
         }
 
         fn receive_data(&mut self, _: Instant) -> Result<Option<Vec<u8>>, Error> {

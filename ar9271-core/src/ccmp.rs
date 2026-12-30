@@ -1,0 +1,214 @@
+//! CCMP (AES-CCM) protection of data frames, done in software.
+
+use aes::Aes128;
+use ccm::aead::{AeadInPlace, KeyInit};
+use ccm::consts::{U8, U13};
+
+type Cipher = ccm::Ccm<Aes128, U8, U13>;
+
+pub const KEY_LEN: usize = 16;
+const HEADER_LEN: usize = 8;
+const MIC_LEN: usize = 8;
+const EXTENDED_IV: u8 = 0x20;
+const PN_MAX: u64 = (1 << 48) - 1;
+
+/// Length of a data frame's 802.11 header.
+pub fn header_len(frame: &[u8]) -> Option<usize> {
+    let [fc0, fc1, ..] = *frame else { return None };
+    let four_addresses = if fc1 & 0x03 == 0x03 { 6 } else { 0 };
+    let qos = if fc0 & 0x80 != 0 { 2 } else { 0 };
+    let len = 24 + four_addresses + qos;
+    (frame.len() >= len).then_some(len)
+}
+
+pub fn tid(header: &[u8]) -> u8 {
+    if header[0] & 0x80 != 0 {
+        header[header.len() - 2] & 0x0f
+    } else {
+        0
+    }
+}
+
+fn nonce(header: &[u8], pn: u64) -> [u8; 13] {
+    let mut n = [0; 13];
+    n[0] = tid(header);
+    n[1..7].copy_from_slice(&header[10..16]);
+    n[7..].copy_from_slice(&pn.to_be_bytes()[2..]);
+    n
+}
+
+/// The header with everything masked that may change on the way.
+fn additional_data(header: &[u8]) -> Vec<u8> {
+    let mut a = header.to_vec();
+    a[0] &= !0x70;
+    a[1] = a[1] & !0x38 | 0x40;
+    a.drain(2..4);
+    a[20] &= 0x0f;
+    a[21] = 0;
+    if header[0] & 0x80 != 0 {
+        let at = a.len() - 2;
+        a[at] &= 0x0f;
+        a[at + 1] = 0;
+    }
+    a
+}
+
+fn cipher(key: &[u8; KEY_LEN]) -> Cipher {
+    Cipher::new(key.into())
+}
+
+pub struct TxKey {
+    key: [u8; KEY_LEN],
+    id: u8,
+    pn: u64,
+}
+
+impl TxKey {
+    pub fn new(key: [u8; KEY_LEN], id: u8) -> Self {
+        TxKey { key, id, pn: 0 }
+    }
+
+    /// Protects a frame, or gives `None` once every packet number is used.
+    pub fn protect(&mut self, header: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+        if self.pn >= PN_MAX {
+            return None;
+        }
+        self.pn += 1;
+        let p = self.pn.to_le_bytes();
+        let mut out = header.to_vec();
+        out[1] |= 0x40;
+        out.extend([
+            p[0],
+            p[1],
+            0,
+            EXTENDED_IV | self.id << 6,
+            p[2],
+            p[3],
+            p[4],
+            p[5],
+        ]);
+        let start = out.len();
+        out.extend(body);
+        let mic = cipher(&self.key)
+            .encrypt_in_place_detached(
+                &nonce(header, self.pn).into(),
+                &additional_data(header),
+                &mut out[start..],
+            )
+            .ok()?;
+        out.extend(mic);
+        Some(out)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CcmpError {
+    Malformed,
+    Replay,
+    Integrity,
+}
+
+/// Key id of a protected frame.
+pub fn key_id(frame: &[u8], header_len: usize) -> Option<u8> {
+    let iv = *frame.get(header_len + 3)?;
+    (iv & EXTENDED_IV != 0).then_some(iv >> 6)
+}
+
+pub struct RxKey {
+    key: [u8; KEY_LEN],
+    /// Highest packet number accepted, per TID.
+    last: [u64; 16],
+}
+
+impl RxKey {
+    /// `sequence` is the last packet number already used with this key.
+    pub fn new(key: [u8; KEY_LEN], sequence: u64) -> Self {
+        RxKey {
+            key,
+            last: [sequence; 16],
+        }
+    }
+
+    pub fn same_key(&self, key: &[u8; KEY_LEN]) -> bool {
+        self.key == *key
+    }
+
+    /// Opens a protected frame and returns its body.
+    pub fn open(&mut self, frame: &[u8], header_len: usize) -> Result<Vec<u8>, CcmpError> {
+        let (header, rest) = frame
+            .split_at_checked(header_len)
+            .ok_or(CcmpError::Malformed)?;
+        if rest.len() < HEADER_LEN + MIC_LEN || rest[3] & EXTENDED_IV == 0 {
+            return Err(CcmpError::Malformed);
+        }
+        let pn = u64::from_le_bytes([rest[0], rest[1], rest[4], rest[5], rest[6], rest[7], 0, 0]);
+        let last = &mut self.last[usize::from(tid(header))];
+        if pn <= *last {
+            return Err(CcmpError::Replay);
+        }
+        let (body, mic) = rest[HEADER_LEN..].split_at(rest.len() - HEADER_LEN - MIC_LEN);
+        let mut body = body.to_vec();
+        cipher(&self.key)
+            .decrypt_in_place_detached(
+                &nonce(header, pn).into(),
+                &additional_data(header),
+                &mut body,
+                mic.into(),
+            )
+            .map_err(|_| CcmpError::Integrity)?;
+        *last = pn;
+        Ok(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(s: &str) -> Vec<u8> {
+        let s: String = s.split_whitespace().collect();
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Test vector of IEEE 802.11, annex on CCMP.
+    #[test]
+    fn standard_vector() {
+        let key: [u8; 16] = hex("c97c1f67ce371185514a8a19f2bdd52f").try_into().unwrap();
+        let header = hex("0848c32c0fd2e128a57c5030f1844408abaea5b8fcba8033");
+        let plain = hex("f8ba1a55d02f85ae967bb62fb6cda8eb7e78a050");
+        let mut tx = TxKey::new(key, 0);
+        tx.pn = 0xb503_9776_e70c - 1;
+        let sealed = tx.protect(&header, &plain).unwrap();
+        assert_eq!(
+            sealed[24..],
+            hex("0ce70020769703b5 f3d0a2fe9a3dbf2342a643e43246e80c3c04d019 7845ce0b16f97623")
+        );
+        let mut rx = RxKey::new(key, 0);
+        assert_eq!(rx.open(&sealed, 24).unwrap(), plain);
+        assert_eq!(rx.open(&sealed, 24), Err(CcmpError::Replay));
+    }
+
+    #[test]
+    fn tampering_is_rejected() {
+        let mut header = vec![0x88, 0x42, 0, 0];
+        header.extend(1..=18u8);
+        header.extend([0x50, 0x01, 0x05, 0x00]);
+        assert_eq!(header_len(&header), Some(26));
+        let sealed = TxKey::new([7; 16], 0).protect(&header, b"hello").unwrap();
+        for at in 0..sealed.len() {
+            let mut bad = sealed.clone();
+            bad[at] ^= 1;
+            let opened = RxKey::new([7; 16], 0).open(&bad, 26);
+            // Duration, and the key id and reserved bits of the CCMP header,
+            // are not covered; neither is the sequence number.
+            let uncovered = [2, 3, 23, 25, 28, 29].contains(&at);
+            assert_eq!(opened.is_ok(), uncovered, "byte {at}");
+        }
+        for len in 0..sealed.len() {
+            assert!(RxKey::new([7; 16], 0).open(&sealed[..len], 26).is_err());
+        }
+    }
+}

@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use crate::chip::{Chip, Transport};
 use crate::eeprom::{Eeprom, Modal};
+use crate::power::Power;
 use crate::regs::*;
 use crate::tables;
 use crate::usb::Error;
@@ -114,16 +115,18 @@ impl<T: Transport> Chip<T> {
         self.simple_command(WMI_DISABLE_INTR)?;
         self.simple_command(WMI_DRAIN_TXQ_ALL)?;
         self.simple_command(WMI_STOP_RECV)?;
-        if let Err(e) = self.change_channel(freq) {
+        if let Err(e) = self.change_channel(eeprom, freq) {
             log::warn!("quick channel change failed ({e}), resetting the radio");
             self.reset_radio(eeprom, freq, false)?;
-            self.change_channel(freq)?;
+            self.change_channel(eeprom, freq)?;
         }
         self.load_ani()?;
         self.simple_command(WMI_START_RECV)?;
         self.start_receive()?;
         self.set_mode()?;
-        self.simple_command(WMI_ENABLE_INTR)
+        self.simple_command(WMI_ENABLE_INTR)?;
+        // The old channel's noise floor does not apply here.
+        self.set(AR_PHY_AGC_CONTROL, AR_PHY_AGC_CONTROL_NF)
     }
 
     fn simple_command(&mut self, id: u16) -> Result<(), Error> {
@@ -205,7 +208,7 @@ impl<T: Transport> Chip<T> {
         }
         self.set(AR_GPIO_INPUT_EN_VAL, AR_GPIO_JTAG_DISABLE)?;
 
-        self.write_initial_values(eeprom)?;
+        self.write_initial_values(eeprom, freq)?;
 
         // Leave the subtype of management frames unmasked for CCMP.
         self.modify(AR_AES_MUTE_MASK1, |v| {
@@ -301,7 +304,7 @@ impl<T: Transport> Chip<T> {
         ])
     }
 
-    fn write_initial_values(&mut self, eeprom: &Eeprom) -> Result<(), Error> {
+    fn write_initial_values(&mut self, eeprom: &Eeprom, freq: u32) -> Result<(), Error> {
         self.write(&[
             (phy(0), 0x0000_0007),
             (AR_PHY_ADC_SERIAL_CTL, AR_PHY_SEL_EXTERNAL_RADIO),
@@ -328,7 +331,8 @@ impl<T: Transport> Chip<T> {
             (AR_PHY_RX_CHAINMASK, eeprom.rx_mask().into()),
             (AR_PHY_CAL_CHAINMASK, eeprom.rx_mask().into()),
             (AR_SELFGEN_MASK, eeprom.tx_mask().into()),
-        ])
+        ])?;
+        self.set_power(eeprom, freq)
     }
 
     fn set_phy(&mut self) -> Result<(), Error> {
@@ -450,6 +454,50 @@ impl<T: Transport> Chip<T> {
             })?;
         }
         Ok(())
+    }
+
+    fn set_power(&mut self, eeprom: &Eeprom, freq: u32) -> Result<(), Error> {
+        let p = Power::new(eeprom, freq);
+        self.modify(AR_PHY_TPCRG1, |v| {
+            let v = AR_PHY_TPCRG1_NUM_PD_GAIN.set(v, p.gain_count - 1);
+            let v = AR_PHY_TPCRG1_PD_GAIN_1.set(v, p.gains[0]);
+            AR_PHY_TPCRG1_PD_GAIN_2.set(v, p.gains[1])
+        })?;
+        let mut writes = vec![(
+            AR_PHY_TPCRG5,
+            AR_PHY_TPCRG5_PD_GAIN_OVERLAP.val(p.overlap)
+                | AR_PHY_TPCRG5_PD_GAIN_BOUNDARY_1.val(p.boundaries[0])
+                | AR_PHY_TPCRG5_PD_GAIN_BOUNDARY_2.val(p.boundaries[1])
+                | AR_PHY_TPCRG5_PD_GAIN_BOUNDARY_3.val(p.boundaries[2])
+                | AR_PHY_TPCRG5_PD_GAIN_BOUNDARY_4.val(p.boundaries[3]),
+        )];
+        writes.extend(
+            (AR_PHY_PDADC_TBL_BASE..)
+                .step_by(4)
+                .zip(p.pdadcs.as_chunks::<4>().0)
+                .map(|(address, values)| (address, u32::from_le_bytes(*values))),
+        );
+        // Lowest byte first.
+        let rates = |v: [u32; 4]| v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24;
+        let (cck, ofdm, ht) = (p.cck, p.ofdm, p.ht20);
+        // Rates 7 to 9 are for 40 MHz, which is not used.
+        writes.extend([
+            (AR_PHY_POWER_TX_RATE1, rates([ofdm[0]; 4])),
+            (AR_PHY_POWER_TX_RATE2, rates(ofdm)),
+            (
+                AR_PHY_POWER_TX_RATE3,
+                rates([cck[0], ofdm[0], cck[1], cck[1]]),
+            ),
+            (
+                AR_PHY_POWER_TX_RATE4,
+                rates([cck[2], cck[2], cck[3], cck[3]]),
+            ),
+            (AR_PHY_POWER_TX_RATE5, rates([ht[0], ht[1], ht[2], ht[3]])),
+            (AR_PHY_POWER_TX_RATE6, rates([ht[4], ht[5], ht[6], ht[7]])),
+            // No per-packet power control.
+            (AR_PHY_POWER_TX_RATE_MAX, 63),
+        ]);
+        self.write(&writes)
     }
 
     fn set_station_mode(&mut self) -> Result<(), Error> {
@@ -613,7 +661,7 @@ impl<T: Transport> Chip<T> {
         self.write(&[(AR9285_AN_RF2G3, compensation)])
     }
 
-    fn change_channel(&mut self, freq: u32) -> Result<(), Error> {
+    fn change_channel(&mut self, eeprom: &Eeprom, freq: u32) -> Result<(), Error> {
         self.write(&[(AR_PHY_RFBUS_REQ, AR_PHY_RFBUS_REQ_EN)])?;
         self.poll(
             AR_PHY_RFBUS_GRANT,
@@ -623,6 +671,7 @@ impl<T: Transport> Chip<T> {
         )?;
         self.set_phy()?;
         self.set_synthesizer(freq)?;
+        self.set_power(eeprom, freq)?;
         us(self.synthesizer_delay()?);
         self.write(&[(AR_PHY_RFBUS_REQ, 0)])?;
         self.set_delta_slope(freq)?;

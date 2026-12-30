@@ -52,11 +52,12 @@ const READY_TIMEOUT: Duration = Duration::from_secs(3);
 const INTERFACE_TIMEOUT: Duration = Duration::from_secs(2);
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_POLL: Duration = Duration::from_millis(500);
-const REG_IN_READS: usize = 4;
+const REG_IN_READS: usize = 16;
 /// One packet, so that every message ends a read.
 const REG_IN_READ_LEN: usize = 64;
 const WLAN_READS: usize = 8;
 const WLAN_READ_LEN: usize = 16 * 1024;
+const WLAN_PACKET: usize = 512;
 
 #[derive(Debug)]
 pub enum Error {
@@ -170,6 +171,7 @@ pub struct Adapter {
     reg_in: Pipe<In>,
     wlan_in: Pipe<In>,
     reg_out: Pipe<Out>,
+    wlan_out: Pipe<Out>,
 }
 
 fn find() -> Result<DeviceInfo, Error> {
@@ -246,19 +248,17 @@ impl Adapter {
         if reselect && let Err(e) = iface.set_alt_setting(0).wait() {
             log::warn!("could not reselect the interface: {e}");
         }
-        iface
-            .descriptor()
-            .and_then(|d| d.endpoints().find(|e| e.address() == EP_WLAN_TX))
-            .ok_or(Error::MissingEndpoint(EP_WLAN_TX))?;
         let reg_in = Pipe::open(&iface, EP_REG_IN)?;
         let wlan_in = Pipe::open(&iface, EP_WLAN_RX)?;
         let reg_out = Pipe::open(&iface, EP_REG_OUT)?;
+        let wlan_out = Pipe::open(&iface, EP_WLAN_TX)?;
         Ok(Adapter {
             device,
             iface,
             reg_in,
             wlan_in,
             reg_out,
+            wlan_out,
         })
     }
 
@@ -365,6 +365,16 @@ impl Transport for Adapter {
         self.reg_out
             .write(data)
             .map_err(|e| Error::Transfer("write REG OUT", e))
+    }
+
+    fn send_data(&mut self, packet: &[u8]) -> Result<(), Error> {
+        let failed = |e| Error::Transfer("write WLAN TX", e);
+        self.wlan_out.write(packet).map_err(failed)?;
+        // Only a short packet ends a transfer.
+        if packet.len().is_multiple_of(WLAN_PACKET) {
+            self.wlan_out.write(&[]).map_err(failed)?;
+        }
+        Ok(())
     }
 
     fn receive_data(&mut self, deadline: Instant) -> Result<Option<Vec<u8>>, Error> {

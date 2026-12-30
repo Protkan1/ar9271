@@ -75,14 +75,22 @@ impl Stream {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Received {
-    /// Nonzero for a damaged frame.
+    /// Error bits, see `damaged`.
     pub status: u8,
     pub signal_dbm: i32,
     /// 802.11 frame without checksum.
     pub frame: Vec<u8>,
 }
 
+/// Checksum, demodulation and FIFO errors. The other bits report decryption,
+/// which the hardware is told not to do.
+const DAMAGED: u8 = 0x07;
+
 impl Received {
+    pub fn damaged(&self) -> bool {
+        self.status & DAMAGED != 0
+    }
+
     pub fn parse(packet: &[u8]) -> Option<Self> {
         let Ok(Message::Frame(message)) = htc::parse(packet) else {
             return None;
@@ -131,6 +139,13 @@ pub struct Beacon {
     pub ssid: Vec<u8>,
     pub channel: Option<u8>,
     pub security: Security,
+    /// Body of the RSN element.
+    pub rsn: Option<Vec<u8>>,
+    /// In units of 500 kbps; the highest bit marks required ones.
+    pub rates: Vec<u8>,
+    pub capabilities: u16,
+    /// 802.11b stations are around, so faster frames need protection.
+    pub protection: bool,
 }
 
 impl Beacon {
@@ -149,8 +164,11 @@ impl Beacon {
             } else {
                 Security::Open
             },
+            rsn: None,
+            rates: Vec::new(),
+            capabilities: u16::from_le_bytes([frame[34], frame[35]]),
+            protection: false,
         };
-        let mut rsn = None;
         let mut rest = &frame[FIXED..];
         while let [id, len, tail @ ..] = rest {
             let Some((body, next)) = tail.split_at_checked(usize::from(*len)) else {
@@ -161,13 +179,15 @@ impl Beacon {
                 (0, ssid) if ssid.iter().any(|b| *b != 0) => beacon.ssid = ssid.to_vec(),
                 (3, [channel]) => beacon.channel = Some(*channel),
                 (61, [channel, ..]) if beacon.channel.is_none() => beacon.channel = Some(*channel),
-                (48, _) => rsn = Some(rsn_security(body)),
+                (1 | 50, _) => beacon.rates.extend(body),
+                (42, [erp, ..]) => beacon.protection = erp & 0x02 != 0,
+                (48, _) => beacon.rsn = Some(body.to_vec()),
                 (221, [0x00, 0x50, 0xf2, 0x01, ..]) => beacon.security = Security::Wpa,
                 _ => {}
             }
         }
-        if let Some(security) = rsn {
-            beacon.security = security;
+        if let Some(rsn) = &beacon.rsn {
+            beacon.security = rsn_security(rsn);
         }
         Some(beacon)
     }
@@ -271,8 +291,12 @@ mod tests {
     #[test]
     fn beacon_fields() {
         let mut elements = b"\x00\x04test\x03\x01\x06".to_vec();
+        elements.extend(b"\x01\x02\x82\x84\x2a\x01\x02\x32\x01\x0c");
         elements.extend(RSN_PSK);
         let b = Beacon::parse(&beacon(&elements, true)).unwrap();
+        assert_eq!(b.rates, [0x82, 0x84, 12]);
+        assert_eq!(b.rsn.as_deref(), Some(&RSN_PSK[2..]));
+        assert_eq!((b.capabilities, b.protection), (0x11, true));
         assert_eq!(b.name(), "test");
         assert_eq!(b.bssid, Mac([2, 0, 0, 0, 0, 2]));
         assert_eq!((b.channel, b.security), (Some(6), Security::Wpa2));

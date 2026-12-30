@@ -1,0 +1,907 @@
+//! Joining a WPA2-Personal network and exchanging Ethernet frames with it.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use crate::ccmp::{self, CcmpError, RxKey, TxKey};
+use crate::chip::{Chip, Transport};
+use crate::eeprom::Mac;
+use crate::regs::AR_D_GBL_IFS_SLOT;
+use crate::rx::{Beacon, Received, Stream};
+use crate::tx::TxCounters;
+use crate::usb::Error;
+use crate::wpa::{self, Action, ETHERTYPE_EAPOL, RSN_BODY, Supplicant, Unsupported};
+
+const TRIES: usize = 6;
+const REPLY_TIMEOUT: Duration = Duration::from_millis(300);
+/// Access points resend handshake messages about once a second.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+/// About 50 beacons.
+const BEACON_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long to stay away from firmware events while waiting for frames.
+const EVENT_INTERVAL: Duration = Duration::from_millis(5);
+
+const FC_ASSOC_REQUEST: u8 = 0x00;
+const FC_ASSOC_RESPONSE: u8 = 0x10;
+const FC_BEACON: u8 = 0x80;
+const FC_DISASSOC: u8 = 0xa0;
+const FC_AUTH: u8 = 0xb0;
+const FC_DEAUTH: u8 = 0xc0;
+const FC_DATA: u8 = 0x08;
+const TYPE_MASK: u8 = 0x0c;
+const NO_DATA: u8 = 0x40;
+const QOS: u8 = 0x80;
+const TO_DS: u8 = 0x01;
+const FROM_DS: u8 = 0x02;
+const MORE_FRAGMENTS: u8 = 0x04;
+const PROTECTED: u8 = 0x40;
+const MANAGEMENT_HEADER: usize = 24;
+
+const CAPABILITY_ESS: u16 = 0x0001;
+const CAPABILITY_PRIVACY: u16 = 0x0010;
+const CAPABILITY_SHORT_SLOT: u16 = 0x0400;
+const SHORT_SLOT_US: u32 = 9;
+const CLOCK_MHZ: u32 = 44;
+
+const REASON_LEAVING: u16 = 3;
+const SNAP: [u8; 6] = [0xaa, 0xaa, 0x03, 0, 0, 0];
+const ETHERNET_HEADER: usize = 14;
+
+/// 1 to 11 Mbps, then 6 to 54 Mbps, in units of 500 kbps.
+const RATES: [u8; 12] = [2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108];
+const BASIC: u8 = 0x80;
+const MIN_RATES: usize = 4;
+
+#[derive(Debug)]
+pub enum StationError {
+    Driver(Error),
+    Unsupported(Unsupported),
+    /// The network requires a rate this driver does not have.
+    Rates,
+    NoAnswer(&'static str),
+    Refused {
+        what: &'static str,
+        status: u16,
+    },
+    /// Keys were not agreed on. `answered` tells whether the access point
+    /// asked and got answers, which means that it did not accept them.
+    Handshake {
+        answered: bool,
+    },
+    Disconnected {
+        reason: u16,
+    },
+    BeaconsLost,
+    KeyExhausted,
+}
+
+impl From<Error> for StationError {
+    fn from(e: Error) -> Self {
+        StationError::Driver(e)
+    }
+}
+
+impl fmt::Display for StationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StationError::Driver(e) => e.fmt(f),
+            StationError::Unsupported(u) => write!(f, "unsupported network security: {u:?}"),
+            StationError::Rates => write!(f, "the network requires unsupported rates"),
+            StationError::NoAnswer(what) => write!(f, "no answer to {what}"),
+            StationError::Refused { what, status } => write!(f, "{what} refused, status {status}"),
+            StationError::Handshake { answered: true } => {
+                write!(f, "the access point did not accept the key")
+            }
+            StationError::Handshake { answered: false } => {
+                write!(f, "the access point did not start the key exchange")
+            }
+            StationError::Disconnected { reason } => {
+                write!(f, "disconnected by the access point, reason {reason}")
+            }
+            StationError::BeaconsLost => write!(f, "the access point is no longer heard"),
+            StationError::KeyExhausted => write!(f, "packet numbers used up"),
+        }
+    }
+}
+
+impl std::error::Error for StationError {}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counters {
+    pub beacons: u64,
+    pub signal_dbm: i32,
+    /// Data frames delivered.
+    pub received: u64,
+    pub undecryptable: u64,
+    pub replayed: u64,
+    pub group_updates: u64,
+}
+
+pub struct Station<T> {
+    chip: Chip<T>,
+    own: Mac,
+    network: Beacon,
+    stream: Stream,
+    supplicant: Supplicant,
+    /// Handshake messages answered.
+    answers: usize,
+    tx_key: Option<TxKey>,
+    rx_key: Option<RxKey>,
+    group_keys: [Option<RxKey>; 4],
+    last_beacon: Instant,
+    inbox: VecDeque<Vec<u8>>,
+    counters: Counters,
+}
+
+/// Rates both sides have, or `None` if the network requires others.
+fn common_rates(network: &[u8]) -> Option<Vec<u8>> {
+    if network
+        .iter()
+        .any(|r| r & BASIC != 0 && !RATES.contains(&(r & !BASIC)))
+    {
+        return None;
+    }
+    let common: Vec<u8> = RATES
+        .into_iter()
+        .filter(|r| network.iter().any(|n| n & !BASIC == *r))
+        .collect();
+    (common.len() >= MIN_RATES).then_some(common)
+}
+
+/// Whether `Station::join` can work with this network.
+pub fn check(network: &Beacon) -> Result<(), StationError> {
+    let rsn = network.rsn.as_deref();
+    let rsn = rsn.ok_or(StationError::Unsupported(Unsupported::NoRsn))?;
+    wpa::check_rsn(rsn).map_err(StationError::Unsupported)?;
+    common_rates(&network.rates).ok_or(StationError::Rates)?;
+    Ok(())
+}
+
+fn random() -> [u8; 32] {
+    let mut out = [0; 32];
+    getrandom::fill(&mut out).expect("the system has no randomness");
+    out
+}
+
+fn le16(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?]))
+}
+
+impl<T: Transport> Station<T> {
+    /// Joins `network`. The radio must be on its channel, and this must be
+    /// the first station since the firmware was started.
+    pub fn join(
+        chip: Chip<T>,
+        own: Mac,
+        network: Beacon,
+        master_key: [u8; 32],
+    ) -> Result<Self, (StationError, Chip<T>)> {
+        if let Err(e) = check(&network) {
+            return Err((e, chip));
+        }
+        let rsn = network.rsn.clone().unwrap();
+        let mut station = Station {
+            supplicant: Supplicant::new(master_key, own, network.bssid, rsn, random),
+            chip,
+            own,
+            network,
+            stream: Stream::default(),
+            answers: 0,
+            tx_key: None,
+            rx_key: None,
+            group_keys: [const { None }; 4],
+            last_beacon: Instant::now(),
+            inbox: VecDeque::new(),
+            counters: Counters::default(),
+        };
+        match station.associate() {
+            Ok(()) => Ok(station),
+            Err(e) => Err((e, station.chip)),
+        }
+    }
+
+    fn associate(&mut self) -> Result<(), StationError> {
+        let bssid = self.network.bssid;
+        self.chip.create_station(self.own)?;
+        self.chip.set_bss(bssid, 0)?;
+
+        // Open system, first message.
+        let reply = self.request(FC_AUTH, FC_AUTH, &[0, 0, 1, 0, 0, 0], "authentication")?;
+        match (le16(&reply, 0), le16(&reply, 2), le16(&reply, 4)) {
+            (Some(0), Some(2), Some(0)) => {}
+            (.., status) => {
+                return Err(StationError::Refused {
+                    what: "authentication",
+                    status: status.unwrap_or(1),
+                });
+            }
+        }
+        log::info!("authenticated");
+
+        let rates = common_rates(&self.network.rates).ok_or(StationError::Rates)?;
+        let request = self.association_request(&rates);
+        let reply = self.request(FC_ASSOC_REQUEST, FC_ASSOC_RESPONSE, &request, "association")?;
+        let (capabilities, id) = match (le16(&reply, 0), le16(&reply, 2), le16(&reply, 4)) {
+            (Some(capabilities), Some(0), Some(id)) => (capabilities, id),
+            (_, status, _) => {
+                return Err(StationError::Refused {
+                    what: "association",
+                    status: status.unwrap_or(1),
+                });
+            }
+        };
+        log::info!("associated, capabilities {capabilities:#06x}");
+        self.chip.create_peer(bssid, &rates)?;
+        self.chip.set_bss(bssid, id)?;
+        if capabilities & CAPABILITY_SHORT_SLOT != 0 {
+            self.chip
+                .write(&[(AR_D_GBL_IFS_SLOT, SHORT_SLOT_US * CLOCK_MHZ)])?;
+        }
+
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        while self.tx_key.is_none() {
+            let answered = self.answers > 0;
+            match self.step(deadline, None) {
+                Ok(_) => {}
+                // How most access points turn a wrong password down.
+                Err(StationError::Disconnected { reason }) if answered => {
+                    log::info!("disconnected during the handshake, reason {reason}");
+                    return Err(StationError::Handshake { answered });
+                }
+                Err(e) => return Err(e),
+            }
+            if Instant::now() >= deadline {
+                return Err(StationError::Handshake { answered });
+            }
+        }
+        log::info!("keys installed");
+        Ok(())
+    }
+
+    fn association_request(&self, rates: &[u8]) -> Vec<u8> {
+        const LISTEN_INTERVAL: u16 = 10;
+        let mut capabilities = CAPABILITY_ESS | CAPABILITY_PRIVACY;
+        capabilities |= self.network.capabilities & CAPABILITY_SHORT_SLOT;
+        let mut out = capabilities.to_le_bytes().to_vec();
+        out.extend(LISTEN_INTERVAL.to_le_bytes());
+        let mut element = |id: u8, body: &[u8]| {
+            out.extend([id, body.len() as u8]);
+            out.extend(body);
+        };
+        element(0, &self.network.ssid);
+        let (first, more) = rates.split_at(rates.len().min(8));
+        element(1, first);
+        if !more.is_empty() {
+            element(50, more);
+        }
+        element(48, &RSN_BODY);
+        out
+    }
+
+    /// Sends a management frame until its answer arrives; returns its body.
+    fn request(
+        &mut self,
+        kind: u8,
+        answer: u8,
+        body: &[u8],
+        what: &'static str,
+    ) -> Result<Vec<u8>, StationError> {
+        for attempt in 1..=TRIES {
+            self.send_management(kind, body)?;
+            let deadline = Instant::now() + REPLY_TIMEOUT;
+            while Instant::now() < deadline {
+                if let Some(body) = self.step(deadline, Some(answer))? {
+                    return Ok(body);
+                }
+            }
+            log::info!(
+                "no answer to {what}, attempt {attempt}, {:?}",
+                self.chip.tx_counters()
+            );
+        }
+        Err(StationError::NoAnswer(what))
+    }
+
+    fn send_management(&mut self, kind: u8, body: &[u8]) -> Result<(), Error> {
+        let bssid = self.network.bssid;
+        let mut frame = header([kind, 0], bssid, self.own, bssid);
+        frame.extend(body);
+        self.chip.send_management(&frame)
+    }
+
+    /// Next Ethernet frame, or `None` once the deadline has passed.
+    pub fn receive(&mut self, deadline: Instant) -> Result<Option<Vec<u8>>, StationError> {
+        loop {
+            if let Some(frame) = self.inbox.pop_front() {
+                return Ok(Some(frame));
+            }
+            self.step(deadline, None)?;
+            if self.inbox.is_empty() && Instant::now() >= deadline {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Handles whatever arrives within a short time. Returns the body of the
+    /// management frame `wanted`, if it came.
+    fn step(
+        &mut self,
+        deadline: Instant,
+        wanted: Option<u8>,
+    ) -> Result<Option<Vec<u8>>, StationError> {
+        let now = Instant::now();
+        self.chip.poll_events(now)?;
+        let mut found = None;
+        if let Some(data) = self.chip.receive_data(deadline.min(now + EVENT_INTERVAL))? {
+            for packet in self.stream.push(&data) {
+                let Some(rx) = Received::parse(&packet).filter(|rx| !rx.damaged()) else {
+                    continue;
+                };
+                if let Some(body) = self.handle(rx, wanted)? {
+                    found = Some(body);
+                }
+            }
+        }
+        if self.last_beacon.elapsed() > BEACON_TIMEOUT {
+            return Err(StationError::BeaconsLost);
+        }
+        Ok(found)
+    }
+
+    fn handle(
+        &mut self,
+        rx: Received,
+        wanted: Option<u8>,
+    ) -> Result<Option<Vec<u8>>, StationError> {
+        let mut frame = rx.frame;
+        if frame.len() < MANAGEMENT_HEADER || frame[10..16] != self.network.bssid.0 {
+            return Ok(None);
+        }
+        let kind = frame[0];
+        if kind & TYPE_MASK == FC_DATA {
+            self.data(&mut frame)?;
+            return Ok(None);
+        }
+        if kind == FC_BEACON {
+            self.last_beacon = Instant::now();
+            self.counters.beacons += 1;
+            self.counters.signal_dbm = rx.signal_dbm;
+            if let Some(beacon) = Beacon::parse(&frame) {
+                self.network.protection = beacon.protection;
+            }
+            return Ok(None);
+        }
+        let to_us = frame[4..10] == self.own.0;
+        let body = &frame[MANAGEMENT_HEADER..];
+        match kind {
+            FC_DEAUTH | FC_DISASSOC if to_us || frame[4] & 1 != 0 => {
+                Err(StationError::Disconnected {
+                    reason: le16(body, 0).unwrap_or(0),
+                })
+            }
+            _ if to_us && Some(kind) == wanted => Ok(Some(body.to_vec())),
+            _ => Ok(None),
+        }
+    }
+
+    fn data(&mut self, frame: &mut Vec<u8>) -> Result<(), StationError> {
+        let group = frame[4] & 1 != 0;
+        if frame[1] & (TO_DS | FROM_DS) != FROM_DS
+            || frame[0] & NO_DATA != 0
+            || !(group || frame[4..10] == self.own.0)
+            // Our own broadcasts come back from the access point.
+            || frame[16..22] == self.own.0
+        {
+            return Ok(());
+        }
+        let Some(header_len) = ccmp::header_len(frame) else {
+            return Ok(());
+        };
+        // The chip aligns the body to four bytes.
+        let padding = header_len.next_multiple_of(4) - header_len;
+        if frame.len() < header_len + padding {
+            return Ok(());
+        }
+        frame.drain(header_len..header_len + padding);
+
+        // Never negotiated, and known ways to smuggle frames in.
+        let fragment = frame[1] & MORE_FRAGMENTS != 0 || frame[22] & 0x0f != 0;
+        let aggregate = frame[0] & QOS != 0 && frame[header_len - 2] & 0x80 != 0;
+        if fragment || aggregate {
+            log::debug!("ignoring a fragment or aggregate");
+            return Ok(());
+        }
+
+        let protected = frame[1] & PROTECTED != 0;
+        let body = if protected {
+            let Some(id) = ccmp::key_id(frame, header_len) else {
+                return Ok(());
+            };
+            let key = if group {
+                self.group_keys[usize::from(id)].as_mut()
+            } else {
+                self.rx_key.as_mut().filter(|_| id == 0)
+            };
+            let Some(key) = key else {
+                self.counters.undecryptable += 1;
+                return Ok(());
+            };
+            match key.open(frame, header_len) {
+                Ok(body) => body,
+                Err(CcmpError::Replay) => {
+                    self.counters.replayed += 1;
+                    return Ok(());
+                }
+                Err(e) => {
+                    self.counters.undecryptable += 1;
+                    log::debug!("{e:?}, group={group}, key {id}");
+                    return Ok(());
+                }
+            }
+        } else {
+            frame[header_len..].to_vec()
+        };
+
+        let Some((ethertype, payload)) = body
+            .strip_prefix(&SNAP)
+            .and_then(|rest| rest.split_at_checked(2))
+        else {
+            return Ok(());
+        };
+        if ethertype == ETHERTYPE_EAPOL.to_be_bytes() {
+            return if group {
+                Ok(())
+            } else {
+                self.eapol(payload, protected)
+            };
+        }
+        // Only the handshake may be in the clear.
+        if !protected {
+            return Ok(());
+        }
+        self.counters.received += 1;
+        self.inbox
+            .push_back([&frame[4..10], &frame[16..22], ethertype, payload].concat());
+        Ok(())
+    }
+
+    fn eapol(&mut self, message: &[u8], protected: bool) -> Result<(), StationError> {
+        let Action {
+            reply,
+            pairwise,
+            group,
+        } = match self.supplicant.handle(message) {
+            Ok(action) => action,
+            Err(e) => {
+                log::info!("handshake message ignored: {e:?}");
+                return Ok(());
+            }
+        };
+        log::info!(
+            "handshake message answered, pairwise key: {}, group key: {}",
+            pairwise.is_some(),
+            group.is_some()
+        );
+        // The access point may not have its keys yet, so answer in kind.
+        let mut frame = self.network.bssid.0.to_vec();
+        frame.extend(self.own.0);
+        frame.extend(ETHERTYPE_EAPOL.to_be_bytes());
+        frame.extend(reply);
+        self.transmit(&frame, protected)?;
+        self.answers += 1;
+
+        if let Some(key) = pairwise {
+            self.tx_key = Some(TxKey::new(key, 0));
+            self.rx_key = Some(RxKey::new(key, 0));
+        }
+        if let Some(group) = group {
+            let slot = &mut self.group_keys[usize::from(group.id)];
+            // The same key again must not make old frames acceptable.
+            if !slot.as_ref().is_some_and(|k| k.same_key(&group.key)) {
+                *slot = Some(RxKey::new(group.key, group.sequence));
+                self.counters.group_updates += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends an Ethernet frame, encrypted.
+    pub fn send(&mut self, ethernet: &[u8]) -> Result<(), StationError> {
+        self.transmit(ethernet, true)
+    }
+
+    fn transmit(&mut self, ethernet: &[u8], protect: bool) -> Result<(), StationError> {
+        assert!(ethernet.len() >= ETHERNET_HEADER, "short Ethernet frame");
+        let to = Mac(ethernet[..6].try_into().unwrap());
+        let header = header([FC_DATA, TO_DS], self.network.bssid, self.own, to);
+        let body = [&SNAP, &ethernet[12..]].concat();
+        let frame = if protect {
+            self.tx_key
+                .as_mut()
+                .and_then(|key| key.protect(&header, &body))
+                .ok_or(StationError::KeyExhausted)?
+        } else {
+            [header, body].concat()
+        };
+        Ok(self.chip.send_data(&frame, self.network.protection)?)
+    }
+
+    pub fn counters(&self) -> Counters {
+        self.counters
+    }
+
+    pub fn tx_counters(&self) -> TxCounters {
+        self.chip.tx_counters()
+    }
+
+    /// Says goodbye, if possible, and gives the chip back.
+    pub fn leave(mut self) -> Chip<T> {
+        let sent = self.send_management(FC_DEAUTH, &REASON_LEAVING.to_le_bytes());
+        if let Err(e) = sent.and_then(|()| {
+            let deadline = Instant::now() + Duration::from_millis(100);
+            self.chip.poll_events(deadline).map(drop)
+        }) {
+            log::info!("could not say goodbye: {e}");
+        }
+        self.chip
+    }
+}
+
+/// 802.11 header. The hardware fills in the duration, the firmware the
+/// sequence number.
+fn header(control: [u8; 2], to: Mac, from: Mac, third: Mac) -> Vec<u8> {
+    let mut h = control.to_vec();
+    h.extend([0, 0]);
+    h.extend(to.0);
+    h.extend(from.0);
+    h.extend(third.0);
+    h.extend([0, 0]);
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::htc::{self, Message};
+    use crate::wpa::tests::Authenticator;
+
+    const AP: Mac = Mac([2, 0, 0, 0, 0, 2]);
+    const STA: Mac = Mac([2, 0, 0, 0, 0, 1]);
+    const HOST: [u8; 6] = [2, 0, 0, 0, 0, 3];
+    const MASTER: [u8; 32] = [3; 32];
+
+    /// An access point behind the firmware's interface.
+    struct FakeAp {
+        events: VecDeque<(u8, Vec<u8>)>,
+        air: VecDeque<Vec<u8>>,
+        wmi: Vec<(u16, Vec<u8>)>,
+        auth: Authenticator,
+        /// Management requests to lose.
+        lose: usize,
+        refuse: bool,
+        lose_fourth: bool,
+        keys: Option<(TxKey, RxKey)>,
+        temporal: [u8; 16],
+        group: TxKey,
+        got: Vec<Vec<u8>>,
+        last_beacon: Instant,
+        beacons: bool,
+    }
+
+    impl FakeAp {
+        fn new(master: [u8; 32]) -> Self {
+            FakeAp {
+                events: VecDeque::new(),
+                air: VecDeque::new(),
+                wmi: Vec::new(),
+                auth: Authenticator::new(master, AP, STA),
+                lose: 0,
+                refuse: false,
+                lose_fourth: false,
+                keys: None,
+                temporal: [0; 16],
+                group: TxKey::new([9; 16], 1),
+                got: Vec::new(),
+                last_beacon: Instant::now(),
+                beacons: true,
+            }
+        }
+
+        fn transmit(&mut self, frame: &[u8]) {
+            let mut frame = frame.to_vec();
+            if frame[0] & 0x8c == 0x88 {
+                frame.splice(26..26, [0, 0]);
+            }
+            let mut payload = vec![0u8; 40];
+            payload[8..10].copy_from_slice(&((frame.len() + 4) as u16).to_be_bytes());
+            payload[10] = 0x08;
+            payload[12] = 40;
+            payload.extend(frame);
+            payload.extend([0; 4]);
+            let message = htc::frame(3, &payload);
+            let mut out = (message.len() as u16).to_le_bytes().to_vec();
+            out.extend([0x00, 0x4e]);
+            out.extend(message);
+            self.air.push_back(out);
+        }
+
+        fn management(&mut self, kind: u8, body: &[u8]) {
+            let frame = [header([kind, 0], STA, AP, AP), body.to_vec()].concat();
+            self.transmit(&frame);
+        }
+
+        fn eapol(&mut self, message: &[u8]) {
+            let header = header([FC_DATA, FROM_DS], STA, AP, AP);
+            let body = [&SNAP, &ETHERTYPE_EAPOL.to_be_bytes()[..], message].concat();
+            let frame = match &mut self.keys {
+                Some((tx, _)) => tx.protect(&header, &body).unwrap(),
+                None => [header, body].concat(),
+            };
+            self.transmit(&frame);
+        }
+
+        fn third(&mut self) {
+            let third = self.auth.third(&RSN_BODY, 1, [9; 16]);
+            self.eapol(&third);
+        }
+
+        /// A QoS frame from a wired host, as real networks send them.
+        fn deliver(&mut self, group: bool, payload: &[u8]) {
+            let to = if group { Mac([0xff; 6]) } else { STA };
+            let mut header = header([FC_DATA, FROM_DS], to, AP, Mac(HOST));
+            if !group {
+                header[0] |= QOS;
+                header.extend([0, 0]);
+            }
+            let body = [&SNAP, &[0x08, 0x00][..], payload].concat();
+            let key = if group {
+                &mut self.group
+            } else {
+                &mut self.keys.as_mut().unwrap().0
+            };
+            let frame = key.protect(&header, &body).unwrap();
+            self.transmit(&frame);
+        }
+
+        fn heard(&mut self, frame: &[u8]) {
+            assert_eq!(frame[4..10], AP.0);
+            assert_eq!(frame[10..16], STA.0);
+            let body = &frame[24..];
+            match frame[0] {
+                FC_AUTH | FC_ASSOC_REQUEST if self.lose > 0 => self.lose -= 1,
+                FC_AUTH => {
+                    assert_eq!(body, [0, 0, 1, 0, 0, 0]);
+                    self.management(FC_AUTH, &[0, 0, 2, 0, 0, 0]);
+                }
+                FC_ASSOC_REQUEST => {
+                    let mut want = vec![0x11, 0x04, 10, 0, 0, 4];
+                    want.extend(b"test");
+                    want.extend([1, 8, 2, 4, 11, 22, 12, 18, 24, 36]);
+                    want.extend([50, 4, 48, 72, 96, 108, 48, 20]);
+                    want.extend(RSN_BODY);
+                    assert_eq!(body, want);
+                    let status = if self.refuse { 17 } else { 0 };
+                    self.management(FC_ASSOC_RESPONSE, &[0x11, 0x04, status, 0, 5, 0xc0]);
+                    if !self.refuse {
+                        let first = self.auth.first();
+                        self.eapol(&first);
+                    }
+                }
+                FC_DATA => self.heard_data(frame),
+                FC_DEAUTH => {}
+                other => panic!("frame type {other:#x}"),
+            }
+        }
+
+        fn heard_data(&mut self, frame: &[u8]) {
+            let protected = frame[1] & PROTECTED != 0;
+            let body = if protected {
+                self.keys.as_mut().unwrap().1.open(frame, 24).unwrap()
+            } else {
+                frame[24..].to_vec()
+            };
+            if body[6..8] != ETHERTYPE_EAPOL.to_be_bytes() {
+                assert!(protected);
+                self.got.push([&frame[16..22], &body[6..]].concat());
+                return;
+            }
+            let message = &body[8..];
+            // Message 2 carries the RSN element, message 4 nothing.
+            if message.len() > 99 {
+                self.temporal = self.auth.second(message);
+                self.third();
+            } else if self.lose_fourth {
+                self.lose_fourth = false;
+                self.third();
+            } else {
+                self.auth.confirm(message, self.keys.is_none());
+                if self.keys.is_none() {
+                    self.keys = Some((TxKey::new(self.temporal, 0), RxKey::new(self.temporal, 0)));
+                }
+            }
+        }
+    }
+
+    impl Transport for FakeAp {
+        fn send(&mut self, frame: &[u8]) -> Result<(), Error> {
+            assert!(!frame.len().is_multiple_of(64));
+            let Ok(Message::Frame(f)) = htc::parse(frame) else {
+                panic!()
+            };
+            let id = u16::from_be_bytes([f.payload[0], f.payload[1]]);
+            self.wmi.push((id, f.payload[4..].to_vec()));
+            self.events.push_back((1, f.payload[..4].to_vec()));
+            Ok(())
+        }
+
+        fn receive(&mut self, _: Instant) -> Result<Option<(u8, Vec<u8>)>, Error> {
+            Ok(self.events.pop_front())
+        }
+
+        fn send_data(&mut self, packet: &[u8]) -> Result<(), Error> {
+            assert_eq!(packet[2..4], [0x7e, 0x69]);
+            assert_eq!(
+                usize::from(u16::from_le_bytes([packet[0], packet[1]])),
+                packet.len() - 4
+            );
+            let Ok(Message::Frame(f)) = htc::parse(&packet[4..]) else {
+                panic!()
+            };
+            let (header, cookie) = match f.endpoint {
+                5 => (8, f.payload[6]),
+                6 => {
+                    assert_eq!(f.payload[..3], [2, 1, 0]);
+                    (12, f.payload[10])
+                }
+                other => panic!("endpoint {other}"),
+            };
+            self.events
+                .push_back((1, vec![0x10, 0x07, 0, 0, 1, cookie, 0x50, 1]));
+            self.heard(&f.payload[header..]);
+            Ok(())
+        }
+
+        fn receive_data(&mut self, _: Instant) -> Result<Option<Vec<u8>>, Error> {
+            if self.beacons && self.last_beacon.elapsed() > Duration::from_millis(100) {
+                self.last_beacon = Instant::now();
+                self.management(FC_BEACON, &[0; 12]);
+            }
+            if self.air.is_empty() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(self.air.pop_front())
+        }
+    }
+
+    fn network() -> Beacon {
+        Beacon {
+            bssid: AP,
+            ssid: b"test".to_vec(),
+            channel: Some(6),
+            security: crate::rx::Security::Wpa2,
+            rsn: Some(RSN_BODY.to_vec()),
+            rates: vec![0x82, 0x84, 0x8b, 0x96, 12, 18, 24, 36, 48, 72, 96, 108],
+            capabilities: 0x0411,
+            protection: false,
+        }
+    }
+
+    fn join(ap: FakeAp) -> Result<Station<FakeAp>, StationError> {
+        Station::join(Chip::for_tests(ap), STA, network(), MASTER).map_err(|(e, _)| e)
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_millis(200)
+    }
+
+    #[test]
+    fn joins_and_exchanges_data() {
+        let mut station = join(FakeAp::new(MASTER)).unwrap();
+        let ids: Vec<u16> = station.chip.transport.wmi.iter().map(|w| w.0).collect();
+        // Interface, own node, limits, BSSID, peer, rates, association, slot.
+        assert_eq!(ids, [0x13, 0x10, 0x18, 0x15, 0x10, 0x17, 0x15, 0x15]);
+        let sizes: Vec<_> = station
+            .chip
+            .transport
+            .wmi
+            .iter()
+            .map(|w| w.1.len())
+            .collect();
+        assert_eq!(sizes[..6], [12, 22, 8, 16, 22, 70]);
+
+        let sent = [&HOST[..], &STA.0, &[0x08, 0x00], b"ping"].concat();
+        station.send(&sent).unwrap();
+        let ap = &mut station.chip.transport;
+        assert_eq!(ap.got, [[&HOST[..], &[0x08, 0x00], b"ping"].concat()]);
+        ap.deliver(false, b"pong");
+        ap.deliver(true, b"to all");
+        let frame = station.receive(soon()).unwrap().unwrap();
+        assert_eq!(frame, [&STA.0, &HOST[..], &[0x08, 0x00], b"pong"].concat());
+        let frame = station.receive(soon()).unwrap().unwrap();
+        assert_eq!(frame, [&[0xff; 6], &HOST[..], &[8, 0], b"to all"].concat());
+
+        // A new group key, exchanged under the pairwise key.
+        let update = station.chip.transport.auth.group(2, [8; 16]);
+        station.chip.transport.eapol(&update);
+        assert_eq!(station.receive(soon()).unwrap(), None);
+        station.chip.transport.group = TxKey::new([8; 16], 2);
+        station.chip.transport.deliver(true, b"again");
+        assert!(station.receive(soon()).unwrap().is_some());
+        let c = station.counters();
+        assert_eq!((c.received, c.undecryptable, c.group_updates), (3, 0, 2));
+        let tx = station.tx_counters();
+        assert_eq!((tx.acked, tx.failed), (tx.sent, 0));
+    }
+
+    #[test]
+    fn survives_losses() {
+        let mut ap = FakeAp::new(MASTER);
+        ap.lose = 2;
+        ap.lose_fourth = true;
+        let mut station = join(ap).unwrap();
+        station.receive(soon()).unwrap();
+        station.chip.transport.deliver(false, b"x");
+        assert!(station.receive(soon()).unwrap().is_some());
+    }
+
+    #[test]
+    fn clear_and_replayed_frames_are_dropped() {
+        let mut station = join(FakeAp::new(MASTER)).unwrap();
+        let ap = &mut station.chip.transport;
+        let mut clear = header([FC_DATA, FROM_DS], STA, AP, Mac(HOST));
+        clear.extend(SNAP);
+        clear.extend([0x08, 0x00, 1, 2, 3]);
+        ap.transmit(&clear);
+        ap.deliver(false, b"x");
+        let again = ap.air.back().unwrap().clone();
+        ap.air.push_back(again);
+        assert!(station.receive(soon()).unwrap().is_some());
+        assert_eq!(station.receive(soon()).unwrap(), None);
+        assert_eq!(station.counters().replayed, 1);
+    }
+
+    #[test]
+    fn failures_are_told_apart() {
+        let mut ap = FakeAp::new(MASTER);
+        ap.refuse = true;
+        assert!(matches!(
+            join(ap),
+            Err(StationError::Refused { status: 17, .. })
+        ));
+
+        let mut ap = FakeAp::new(MASTER);
+        ap.lose = usize::MAX;
+        assert!(matches!(
+            join(ap),
+            Err(StationError::NoAnswer("authentication"))
+        ));
+
+        let mut station = join(FakeAp::new(MASTER)).unwrap();
+        station.chip.transport.management(FC_DEAUTH, &[2, 0]);
+        assert!(matches!(
+            station.receive(soon()),
+            Err(StationError::Disconnected { reason: 2 })
+        ));
+
+        let mut station = join(FakeAp::new(MASTER)).unwrap();
+        station.chip.transport.beacons = false;
+        station.last_beacon -= BEACON_TIMEOUT;
+        assert!(matches!(
+            station.receive(soon()),
+            Err(StationError::BeaconsLost)
+        ));
+    }
+
+    #[test]
+    fn network_checks() {
+        assert!(check(&network()).is_ok());
+        let mut n = network();
+        n.rsn = None;
+        assert!(check(&n).is_err());
+        let mut n = network();
+        // Requires 802.11n.
+        n.rates.push(0xff);
+        assert!(matches!(check(&n), Err(StationError::Rates)));
+    }
+}

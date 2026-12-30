@@ -1,11 +1,16 @@
 //! User-space driver core for the Atheros AR9271 USB Wi-Fi chip.
 
+pub mod ccmp;
 pub mod chip;
 pub mod eeprom;
 pub mod firmware;
 pub mod htc;
+pub mod power;
 pub mod radio;
 mod regs;
 pub mod rx;
+pub mod station;
 mod tables;
+pub mod tx;
 pub mod usb;
+pub mod wpa;

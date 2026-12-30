@@ -2,14 +2,22 @@
 
 ## Durum
 - **Aşama 0 ve 1: Windows'ta ve macOS'ta geçti (30.12.2026).** Üç soğuk açılışta aynı EEPROM ve MAC okundu. macOS `sudo` istemiyor.
-- **Aşama 2: kod hazır, donanımda henüz çalıştırılmadı.** `ar9271 scan` telsizi açıyor, 1-13. kanalları dinleyip ağları listeliyor. Sadece dinliyor, yayın yapmıyor.
+- **Aşama 2: macOS'ta geçti (30.12.2026).** `ar9271 scan` telsizi açıyor, 1-13. kanalları dinleyip ağları listeliyor.
+- **Aşama 3: kod hazır, donanımda henüz çalıştırılmadı.** `ar9271 connect` ağları numaralı listeliyor, parolayı terminalde soruyor (ekrana ve günlüğe yazmıyor), bağlanıp 10 dakika bekliyor. Şifreli trafiğin iki yönde geçtiği DHCP DISCOVER/OFFER ile görülüyor.
+- `-v` günlüğü artık ekrana değil, bulunulan klasördeki `ar9271.log` dosyasına yazıyor.
+
+## Aşama 3 nasıl doğrulandı
+- Gönderme gücü: OpenBSD'nin C kodu ile aynı sahte çipte karşılaştırıldı, 14 kanalın hepsinde register değerleri aynı. OpenBSD'nin üst ölçüm noktası yerine alttakini okuyan hatası karşılaştırmada düzeltildi (Linux doğrusunu yapıyor).
+- Güç 16 dBm ile sınırlı: 4 dBi antenle 20 dBm EIRP. Kazanç tablosu Linux'un yeni sürümü.
+- CCMP: IEEE 802.11 test vektörü. WPA2 anahtarları: Python ile ayrıca hesaplandı. Bağlanma, kayıp çerçeve, tekrar saldırısı, yanlış cevaplar: sahte erişim noktasıyla test ediliyor.
+- Desteklenmeyenler: gizli ağ, WPA3, TKIP, 802.11n (Aşama 6).
 
 ## Aşama 2 nasıl doğrulandı
 - OpenBSD'nin C kodu ile bu kod aynı sahte çipte çalıştırıldı, register yazmaları karşılaştırıldı: açılış ve kanal değiştirmede 914 yazmadan 3'ü farklı.
   - `0x985c` ve `0x9924`: OpenBSD burada 5 GHz değerlerini yazıyor, burada Linux'un 2.4 GHz değerleri var.
   - `0x8344`: OpenBSD okuduğu değeri aynen geri yazıyor, gereksiz.
-- Dinleme tabloları OpenBSD ve Linux'ta birebir aynı. Normal güçlü gönderme kazancı tablosu farklı; Aşama 3'te seçilecek.
-- Eksik: gönderme gücü ayarı (Aşama 3) ve EEPROM'da parazit frekansı yazan adaptörler için önlem (uyarı veriyor).
+- Dinleme tabloları OpenBSD ve Linux'ta birebir aynı.
+- Eksik: EEPROM'da parazit frekansı yazan adaptörler için önlem (uyarı veriyor).
 
 ## Donanımda görülenler
 - Açılış ROM'unda `bcdDevice = 0x0108`, 1.4.0 firmware çalışırken `0xffff`.
