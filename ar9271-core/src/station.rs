@@ -35,6 +35,7 @@ const QOS: u8 = 0x80;
 const TO_DS: u8 = 0x01;
 const FROM_DS: u8 = 0x02;
 const MORE_FRAGMENTS: u8 = 0x04;
+const RETRY: u8 = 0x08;
 const PROTECTED: u8 = 0x40;
 const MANAGEMENT_HEADER: usize = 24;
 
@@ -122,6 +123,14 @@ pub struct Counters {
     pub group_updates: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RateCounters {
+    pub good: u32,
+    /// Good ones that were not the first attempt.
+    pub retried: u32,
+    pub damaged: u32,
+}
+
 pub struct Station<T> {
     chip: Chip<T>,
     own: Mac,
@@ -136,8 +145,8 @@ pub struct Station<T> {
     last_beacon: Instant,
     inbox: VecDeque<Vec<u8>>,
     counters: Counters,
-    /// Good and damaged frames by hardware rate code.
-    rates: BTreeMap<u8, (u32, u32)>,
+    /// Data frames from the access point to us, by hardware rate code.
+    rates: BTreeMap<u8, RateCounters>,
     /// Losses already counted for the current pairwise key.
     lost_before: u64,
     started: Instant,
@@ -215,6 +224,13 @@ impl<T: Transport> Station<T> {
 
     fn associate(&mut self) -> Result<(), StationError> {
         let bssid = self.network.bssid;
+        log::info!(
+            "network: capabilities {:#06x}, rates {:02x?}, RSN {:02x?}, protection {}",
+            self.network.capabilities,
+            self.network.rates,
+            self.network.rsn,
+            self.network.protection
+        );
         self.chip.create_station(self.own)?;
         self.chip.set_bss(bssid, 0)?;
 
@@ -351,13 +367,11 @@ impl<T: Transport> Station<T> {
                     log::warn!("unreadable packet of {} bytes", packet.len());
                     continue;
                 };
-                let rate = self.rates.entry(rx.rate).or_default();
+                self.count(&rx);
                 if rx.damaged() {
-                    rate.1 += 1;
                     self.counters.damaged += 1;
                     continue;
                 }
-                rate.0 += 1;
                 if let Some(body) = self.handle(rx, wanted)? {
                     found = Some(body);
                 }
@@ -367,6 +381,24 @@ impl<T: Transport> Station<T> {
             return Err(StationError::BeaconsLost);
         }
         Ok(found)
+    }
+
+    fn count(&mut self, rx: &Received) {
+        let f = &rx.frame;
+        if f.len() < MANAGEMENT_HEADER
+            || f[0] & TYPE_MASK != FC_DATA
+            || f[4..10] != self.own.0
+            || f[10..16] != self.network.bssid.0
+        {
+            return;
+        }
+        let rate = self.rates.entry(rx.rate).or_default();
+        if rx.damaged() {
+            rate.damaged += 1;
+        } else {
+            rate.good += 1;
+            rate.retried += u32::from(f[1] & RETRY != 0);
+        }
     }
 
     fn handle(
@@ -572,9 +604,9 @@ impl<T: Transport> Station<T> {
         self.counters
     }
 
-    /// (hardware rate code, good, damaged) frames received.
-    pub fn rates(&self) -> impl Iterator<Item = (u8, u32, u32)> {
-        self.rates.iter().map(|(r, n)| (*r, n.0, n.1))
+    /// Counters since the last call, by hardware rate code.
+    pub fn take_rates(&mut self) -> BTreeMap<u8, RateCounters> {
+        std::mem::take(&mut self.rates)
     }
 
     pub fn chip(&mut self) -> &mut Chip<T> {

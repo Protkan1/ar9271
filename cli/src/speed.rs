@@ -12,14 +12,11 @@ use crate::net::{HttpError, Link, Net, Ping};
 const PINGS: u16 = 100;
 const PING_INTERVAL: Duration = Duration::from_millis(100);
 const INTERNET: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
-const DOWNLOAD_TIME: Duration = Duration::from_secs(8);
+const DOWNLOAD_TIME: Duration = Duration::from_secs(10);
 const GOAL_MBPS: f64 = 5.0;
-/// Public test files that are served without TLS.
-const FILES: [(&str, &str); 3] = [
-    ("cachefly.cachefly.net", "/100mb.test"),
-    ("proof.ovh.net", "/files/100Mb.dat"),
-    ("speedtest.tele2.net", "/100MB.zip"),
-];
+/// A public test file that is served without TLS.
+const FILE: (&str, &str) = ("cachefly.cachefly.net", "/100mb.test");
+const DOWNLOADS: usize = 2;
 
 impl Link for Station<Adapter> {
     type Error = StationError;
@@ -49,13 +46,6 @@ pub fn test() -> Result<bool, Error> {
     };
     let (c, tx) = (net.link().counters(), net.link().tx_counters());
     log::info!("{c:?} {tx:?}");
-    let rates: Vec<_> = net
-        .link()
-        .rates()
-        .map(|(code, good, bad)| format!("{}:{good}/{bad}", rate_name(code)))
-        .collect();
-    log::info!("rates good/damaged: {}", rates.join(" "));
-    println!("Hız başına sağlam/bozuk çerçeve: {}", rates.join("  "));
     println!(
         "Telsiz: {} dBm, alınan {}, çözülemeyen {}, tekrar {}, gönderilen {} (onaylı {}, kayıp {})",
         c.signal_dbm,
@@ -100,14 +90,9 @@ fn run(net: &mut Net<Station<Adapter>>) -> Result<bool, StationError> {
 
     let dns = lease.dns.first().copied().unwrap_or(INTERNET);
     let mut best = 0f64;
-    println!("İndirme, önce şimdiki ayarla:");
-    for (host, path) in FILES {
-        best = best.max(measure(net, host, path, dns)?);
-    }
-    println!("İndirme, çip kareleri daha erken bildirirken:");
-    net.link_mut().chip().report_frames_sooner()?;
-    for (host, path) in FILES {
-        best = best.max(measure(net, host, path, dns)?);
+    // The access point may need the first one to find a good rate.
+    for _ in 0..DOWNLOADS {
+        best = best.max(measure(net, FILE.0, FILE.1, dns)?);
     }
 
     let no_loss = near.received == near.sent;
@@ -135,12 +120,15 @@ fn measure(
             return Ok(0.0);
         }
     };
+    net.link_mut().take_rates();
     let before = net.link().counters();
     let chip_before = net.link_mut().chip().firmware_counters()?;
     let result = net.download(address, host, path, DOWNLOAD_TIME)?;
     let after = net.link().counters();
     let chip = net.link_mut().chip().firmware_counters()?;
     log::info!("{host}: {result:?}\n  {before:?}\n  {after:?}\n  {chip_before:?}\n  {chip:?}");
+    let rates = net.link_mut().take_rates();
+    log::info!("rates: {rates:?}");
     match result {
         Ok(d) => {
             let lost = after.lost - before.lost;
@@ -155,6 +143,15 @@ fn measure(
                 chip.rx_out_of_buffers - chip_before.rx_out_of_buffers,
                 chip.rx_no_memory - chip_before.rx_no_memory
             );
+            for (code, r) in rates {
+                println!(
+                    "    {} Mbps ile gelen: {} sağlam ({} tekrar deneme), {} bozuk",
+                    rate_name(code),
+                    r.good,
+                    r.retried,
+                    r.damaged
+                );
+            }
             return Ok(d.mbps());
         }
         Err(HttpError::NoConnection) => println!("  {host}: bağlanılamadı"),
@@ -176,7 +173,7 @@ fn show(what: &str, p: Ping) {
 }
 
 /// Mbps of a hardware rate code.
-fn rate_name(code: u8) -> String {
+pub fn rate_name(code: u8) -> String {
     match code {
         0x1b => "1".into(),
         0x1a | 0x1e => "2".into(),
@@ -190,6 +187,7 @@ fn rate_name(code: u8) -> String {
         0x0d => "36".into(),
         0x08 => "48".into(),
         0x0c => "54".into(),
+        0x80..=0x87 => format!("MCS{}", code & 7),
         other => format!("{other:#04x}"),
     }
 }

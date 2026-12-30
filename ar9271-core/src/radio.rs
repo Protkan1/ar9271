@@ -71,6 +71,8 @@ const fn phy(i: u32) -> u32 {
     0x9800 + i * 4
 }
 const AR_PHY_CCA0: u32 = 0x9864;
+/// Power of both halves, and their product.
+const CAL_MEASUREMENTS: [u32; 3] = [0x9c10, 0x9c14, 0x9c18];
 /// Chain 0 registers repeat here for chain 1.
 const CHAIN1: u32 = 0x1000;
 
@@ -96,6 +98,19 @@ fn delta_slope(coeff: u32) -> (u32, u32) {
     let exp = 14 + 24 - coeff.ilog2();
     let man = coeff + (1 << (24 - exp - 1));
     (exp - 16, man >> (24 - exp))
+}
+
+/// Correction factors from the calibration's sums, as register fields.
+fn iq_correction(power_i: u32, power_q: u32, product: i32) -> Option<(u32, u32)> {
+    let i_denominator = (power_i / 2 + power_q / 2) / 128;
+    let q_denominator = power_q / 64;
+    if i_denominator == 0 || q_denominator == 0 {
+        return None;
+    }
+    let i = product.unsigned_abs() / i_denominator;
+    let i = if product < 0 { i } else { 0x40 - (i & 0x3f) };
+    let q = i64::from(power_i / q_denominator) - 64;
+    Some((i & 0x3f, q.clamp(-16, 15) as u32 & 0x1f))
 }
 
 impl<T: Transport> Chip<T> {
@@ -714,11 +729,44 @@ impl<T: Transport> Chip<T> {
         self.clear(AR_DIAG_SW, AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT)
     }
 
-    /// Makes the chip report received frames sooner: 250 us after the last
-    /// one and 700 us after the first, as Linux does on this chip, instead of
-    /// OpenBSD's 500 and 2000.
-    pub fn report_frames_sooner(&mut self) -> Result<(), Error> {
-        self.write(&[(AR_RIMT, AR_RIMT_FIRST.val(700) | AR_RIMT_LAST.val(250))])
+    /// Starts measuring the imbalance between the receiver's two halves,
+    /// which spoils the fast rates. It needs frames to be received.
+    pub fn start_iq_calibration(&mut self) -> Result<(), Error> {
+        self.modify(AR_PHY_TIMING_CTRL4_0, |v| {
+            AR_PHY_TIMING_CTRL4_IQCAL_LOG_COUNT_MAX.set(v, 10)
+        })?;
+        self.write(&[(AR_PHY_CALMODE, AR_PHY_CALMODE_IQ)])?;
+        self.set(AR_PHY_TIMING_CTRL4_0, AR_PHY_TIMING_CTRL4_DO_CAL)
+    }
+
+    /// Applies the measured correction. `false` while still measuring.
+    pub fn finish_iq_calibration(&mut self) -> Result<bool, Error> {
+        if self.read(AR_PHY_TIMING_CTRL4_0)? & AR_PHY_TIMING_CTRL4_DO_CAL != 0 {
+            return Ok(false);
+        }
+        let measured = self.read_many(&CAL_MEASUREMENTS)?;
+        let (i, q, product) = (measured[0], measured[1], measured[2] as i32);
+        let correction = iq_correction(i, q, product);
+        log::info!("IQ calibration: {i:#x} {q:#x} {product}, correction {correction:?}");
+        if let Some((i, q)) = correction {
+            self.modify(AR_PHY_TIMING_CTRL4_0, |v| {
+                let v = AR_PHY_TIMING_CTRL4_IQCORR_Q_I_COFF.set(v, i);
+                AR_PHY_TIMING_CTRL4_IQCORR_Q_Q_COFF.set(v, q)
+            })?;
+        }
+        self.set(AR_PHY_TIMING_CTRL4_0, AR_PHY_TIMING_CTRL4_IQCORR_ENABLE)?;
+        Ok(true)
+    }
+
+    /// Also receives frames meant for others, or stops doing so.
+    pub fn listen_to_all(&mut self, all: bool) -> Result<(), Error> {
+        self.modify(AR_RX_FILTER, |v| {
+            if all {
+                v | AR_RX_FILTER_PROM
+            } else {
+                v & !AR_RX_FILTER_PROM
+            }
+        })
     }
 
     /// Measured noise floor in dBm, once its calibration has finished.
@@ -764,6 +812,24 @@ mod tests {
         assert_eq!(frequency(14), Some(2484));
         assert_eq!(frequency(0), None);
         assert_eq!(frequency(15), None);
+    }
+
+    type IqCase = ((u32, u32, i32), Option<(u32, u32)>);
+    const IQ_CASES: [IqCase; 6] = [
+        ((305419896, 301989888, 1048576), Some((0, 0))),
+        ((305419896, 301989888, -3145728), Some((1, 0))),
+        ((16777216, 33554432, 0), Some((0, 16))),
+        ((50331648, 16777216, 2147483647), Some((1, 15))),
+        ((1000000, 1010000, -15000), Some((1, 31))),
+        ((63, 63, 5), None),
+    ];
+
+    /// Values computed with OpenBSD's `ar5008_calib_iq`.
+    #[test]
+    fn iq_corrections() {
+        for (measured, expected) in IQ_CASES {
+            assert_eq!(iq_correction(measured.0, measured.1, measured.2), expected);
+        }
     }
 
     #[test]

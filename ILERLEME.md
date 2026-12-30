@@ -6,8 +6,10 @@
 - **Aşama 3: macOS'ta geçti (30.12.2026).** `ar9271 connect` 10 dakika bağlı kaldı: 29 çerçevenin 29'u onaylandı, beacon'ların %99,6'sı duyuldu, grup anahtarı yenilendi. 23 DHCP isteğinden 2'si cevapsız kaldı, nedeni bilinmiyor. Parola terminalde soruluyor, ekrana ve günlüğe yazılmıyor.
 - **Aşama 4: macOS'ta denendi, hız dışında geçti (30.12.2026).** Modeme 100 pingde %0 kayıp (4,3 ms), internete 50 pingde %0 kayıp, HTTP indirme çalıştı ama 0,6 Mbps (hedef 5).
   - Gönderme temiz: 911/911 onaylı, çoğu 54 Mbps. USB akışında kopma yok.
-  - Aynı IP yığını, 60 ms gecikme ve cubic sunucuyla: kayıpsız 19 Mbps, %1 kayıpta 3, %5 kayıpta 0,8, %10 kayıpta 0,6. Yani alma tarafında yaklaşık %5-10 kayıp olmalı.
-  - `ar9271 test` artık kaybı ölçüyor: modemden gelen CCMP paket numaralarındaki boşluklar, bozuk çerçeveler, firmware'in taşma sayaçları. İndirmeyi iki kesme ayarıyla deniyor.
+  - İlk tahmin (alma tarafında paket kaybı) yanlıştı: CCMP paket numaralarında hiç boşluk yok, firmware'de taşma yok.
+  - Asıl neden: modem bize neredeyse her şeyi 1 Mbps ile yolluyor (2861 kare; 6 Mbps 117). 24 Mbps ile gelen 17 karenin hepsi bozuk.
+  - Eksik bulundu: Linux ve OpenBSD alıcıda IQ kalibrasyonu yapıyor, bu kod yapmıyordu. Eklendi; hesap OpenBSD'nin C fonksiyonuyla karşılaştırıldı. Hızı düzeltip düzeltmediği donanımda henüz görülmedi.
+  - `ar9271 test` kalibrasyondan önce ve sonra havadaki veri karelerini hız hız sayıyor, indirmede modemin seçtiği hızları yazıyor.
 - Aşama 4 yığını Linux'un ağ yığınına karşı sanal ağ kartıyla denendi: DHCP, ping, DNS, HTTP; %0, %1 ve %5 paket kaybıyla.
 - `-v` günlüğü artık ekrana değil, bulunulan klasördeki `ar9271.log` dosyasına yazıyor.
 

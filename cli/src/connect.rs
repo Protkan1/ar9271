@@ -1,18 +1,22 @@
 //! Stage 3: joins a network and stays connected.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Write, stdin, stdout};
 use std::time::{Duration, Instant};
 
 use ar9271_core::chip::Chip;
 use ar9271_core::eeprom::Mac;
 use ar9271_core::radio;
+use ar9271_core::rx::{Received, Stream};
 use ar9271_core::station::{self, Station, StationError};
 use ar9271_core::usb::{Adapter, Error};
 use ar9271_core::wpa;
 
+use crate::speed::rate_name;
 use crate::{Heard, dhcp, listen, start};
 
+const CALIBRATION_TIMEOUT: Duration = Duration::from_secs(5);
+const SURVEY_TIME: Duration = Duration::from_secs(5);
 const GOAL: Duration = Duration::from_secs(10 * 60);
 const REPORT_INTERVAL: Duration = Duration::from_secs(30);
 /// Until the first answer; then only with every report.
@@ -46,9 +50,14 @@ pub fn join() -> Result<Option<(Station<Adapter>, Mac)>, Error> {
     };
 
     println!("Bağlanılıyor...");
-    let started = Instant::now();
     let (mut chip, eeprom) = start(network.channel)?;
     chip.tune(&eeprom, radio::frequency(network.channel).unwrap())?;
+    println!("Alıcı kalibrasyondan önce, ağdaki herkesten duyulan:");
+    survey(&mut chip)?;
+    calibrate(&mut chip)?;
+    println!("Kalibrasyondan sonra:");
+    survey(&mut chip)?;
+    let started = Instant::now();
     let mac = eeprom.mac();
     let station = match Station::join(chip, mac, network.beacon, master_key) {
         Ok(station) => station,
@@ -65,6 +74,57 @@ pub fn join() -> Result<Option<(Station<Adapter>, Mac)>, Error> {
         started.elapsed().as_millis()
     );
     Ok(Some((station, mac)))
+}
+
+/// Corrects the receiver with the help of whatever is on the air.
+fn calibrate(chip: &mut Chip<Adapter>) -> Result<(), Error> {
+    let started = Instant::now();
+    chip.start_iq_calibration()?;
+    while started.elapsed() < CALIBRATION_TIMEOUT {
+        chip.receive_data(Instant::now() + Duration::from_millis(50))?;
+        if chip.finish_iq_calibration()? {
+            println!(
+                "Alıcı kalibre edildi ({} ms)",
+                started.elapsed().as_millis()
+            );
+            return Ok(());
+        }
+    }
+    println!("UYARI: alıcı kalibrasyonu bitmedi");
+    Ok(())
+}
+
+/// Counts everyone's data frames by rate, without looking inside.
+fn survey(chip: &mut Chip<Adapter>) -> Result<(), Error> {
+    let mut rates: BTreeMap<u8, (u32, u32)> = BTreeMap::new();
+    let mut stream = Stream::default();
+    chip.listen_to_all(true)?;
+    let deadline = Instant::now() + SURVEY_TIME;
+    while Instant::now() < deadline {
+        let Some(data) = chip.receive_data(deadline)? else {
+            break;
+        };
+        for rx in stream.push(&data).iter().filter_map(|p| Received::parse(p)) {
+            if rx.frame.first().is_none_or(|t| t & 0x0c != 0x08) {
+                continue;
+            }
+            let count = rates.entry(rx.rate).or_default();
+            if rx.damaged() {
+                count.1 += 1;
+            } else {
+                count.0 += 1;
+            }
+        }
+    }
+    chip.listen_to_all(false)?;
+    log::info!("survey: {rates:?}");
+    if rates.is_empty() {
+        println!("  hiç veri karesi yok");
+    }
+    for (code, (good, damaged)) in rates {
+        println!("  {} Mbps: {good} sağlam, {damaged} bozuk", rate_name(code));
+    }
+    Ok(())
 }
 
 pub fn finish(chip: Chip<Adapter>) {
