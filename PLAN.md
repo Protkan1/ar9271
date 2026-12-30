@@ -6,7 +6,7 @@
 | 1 | Servisleri bağla, register, EEPROM | MAC her seferinde aynı |
 | 2 | Çip ayarı, kanal, dinleme | `scan` ağları listeliyor |
 | 3 | Bağlanma, WPA2, yazılım CCMP | 10 dakika kopmuyor |
-| 4 | Windows'ta DHCP, ping, indirme | %0 kayıp, en az 5 Mbps |
+| 4 | DHCP, ping, indirme (programın içinde) | %0 kayıp, en az 5 Mbps |
 | 5 | macOS `feth` köprüsü | Safari, en az 5 Mbps |
 | 6 | 802.11n, A-MPDU | Hedef 20 Mbps ve üstü |
 | 7 | Açılışta çalışma, toparlanma, kaldırma | Kendi kendine bağlanıyor |

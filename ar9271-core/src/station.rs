@@ -527,6 +527,11 @@ impl<T: Transport> Station<T> {
         Ok(self.chip.send_data(&frame, self.network.protection)?)
     }
 
+    /// Unpredictable number for the caller's own protocols.
+    pub fn seed(&self) -> u64 {
+        u64::from_le_bytes(random()[..8].try_into().unwrap())
+    }
+
     pub fn counters(&self) -> Counters {
         self.counters
     }

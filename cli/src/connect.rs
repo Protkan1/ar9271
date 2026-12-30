@@ -5,6 +5,7 @@ use std::io::{Write, stdin, stdout};
 use std::time::{Duration, Instant};
 
 use ar9271_core::chip::Chip;
+use ar9271_core::eeprom::Mac;
 use ar9271_core::radio;
 use ar9271_core::station::{self, Station, StationError};
 use ar9271_core::usb::{Adapter, Error};
@@ -18,6 +19,17 @@ const REPORT_INTERVAL: Duration = Duration::from_secs(30);
 const DISCOVER_INTERVAL: Duration = Duration::from_secs(3);
 
 pub fn connect() -> Result<bool, Error> {
+    let Some((station, mac)) = join()? else {
+        return Ok(false);
+    };
+    println!("10 dakika bekleniyor.");
+    let (chip, passed) = hold(station, mac);
+    finish(chip);
+    Ok(passed)
+}
+
+/// Lets the user pick a network and joins it. Failures are already told.
+pub fn join() -> Result<Option<(Station<Adapter>, Mac)>, Error> {
     println!("Ağlar aranıyor...");
     let (mut chip, eeprom) = start(1)?;
     let mut list = listen(&mut chip, &eeprom)?;
@@ -27,10 +39,10 @@ pub fn connect() -> Result<bool, Error> {
     let mut names = HashSet::new();
     list.retain(|n| !n.beacon.ssid.is_empty() && names.insert(n.beacon.ssid.clone()));
     let Some(network) = choose(list) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(master_key) = ask_key(&network.beacon.ssid) else {
-        return Ok(false);
+        return Ok(None);
     };
 
     println!("Bağlanılıyor...");
@@ -45,26 +57,24 @@ pub fn connect() -> Result<bool, Error> {
             println!("HATA: {}", explain(&e));
             println!("  Gönderilen: {:?}", chip.tx_counters());
             finish(chip);
-            return Ok(false);
+            return Ok(None);
         }
     };
     println!(
-        "BAĞLANDI ({} ms). WPA2 anahtarları kuruldu, 10 dakika bekleniyor.",
+        "BAĞLANDI ({} ms), WPA2 anahtarları kuruldu.",
         started.elapsed().as_millis()
     );
-    let (chip, passed) = hold(station, mac);
-    finish(chip);
-    Ok(passed)
+    Ok(Some((station, mac)))
 }
 
-fn finish(chip: Chip<Adapter>) {
+pub fn finish(chip: Chip<Adapter>) {
     if let Err(e) = chip.cold_reset().and_then(Adapter::reconnect) {
         println!("Adaptör sıfırlanamadı: {e}. Çıkarıp takın.");
     }
 }
 
 /// Stays connected until the goal or a failure.
-fn hold(mut station: Station<Adapter>, mac: ar9271_core::eeprom::Mac) -> (Chip<Adapter>, bool) {
+fn hold(mut station: Station<Adapter>, mac: Mac) -> (Chip<Adapter>, bool) {
     let started = Instant::now();
     let mut next_report = started + REPORT_INTERVAL;
     let mut next_discover = started;
@@ -213,7 +223,7 @@ fn ask_key(ssid: &[u8]) -> Option<[u8; 32]> {
     }
 }
 
-fn explain(e: &StationError) -> String {
+pub fn explain(e: &StationError) -> String {
     match e {
         StationError::Driver(e) => e.to_string(),
         StationError::Unsupported(u) => match u {

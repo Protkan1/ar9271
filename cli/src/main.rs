@@ -1,5 +1,7 @@
 mod connect;
 mod dhcp;
+mod net;
+mod speed;
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -13,7 +15,7 @@ use ar9271_core::radio;
 use ar9271_core::rx::{Beacon, Received, Stream};
 use ar9271_core::usb::{Adapter, Error};
 
-const USAGE: &str = "Kullanım: ar9271 <probe|info|scan|connect> [-v]";
+const USAGE: &str = "Kullanım: ar9271 <probe|info|scan|connect|test> [-v]";
 
 /// Written with `-v`, in the current directory.
 const LOG: &str = "ar9271.log";
@@ -30,6 +32,8 @@ fn main() -> ExitCode {
             ["scan", "-v"] => (scan, true),
             ["connect"] => (connect::connect, false),
             ["connect", "-v"] => (connect::connect, true),
+            ["test"] => (speed::test, false),
+            ["test", "-v"] => (speed::test, true),
             _ => {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
