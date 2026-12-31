@@ -36,6 +36,9 @@ const ADDRESS_TIMEOUT: Duration = Duration::from_secs(30);
 const WATCH_INTERVAL: Duration = Duration::from_secs(5);
 /// Looks in a row that find another network in use.
 const MISSES: u32 = 2;
+/// Looks for an IPv6 address at first, and then only every so many times.
+const EARLY_LOOKS: u32 = 12;
+const LATER_LOOKS: u32 = 12;
 const ADDRESS_POLL: Duration = Duration::from_millis(250);
 
 // <net/bpf.h>
@@ -456,11 +459,14 @@ fn configure_once(cancelled: &AtomicBool, announced: &mut bool) -> io::Result<bo
         println!("IPv6 açılamadı: {e}");
     }
     let mut preference_v6 = None;
+    let mut looks = 0;
     // macOS may set its networks up again, as it does while it starts.
     let mut misses = 0;
     while misses < MISSES && !cancelled() {
         thread::park_timeout(WATCH_INTERVAL);
+        looks += 1;
         if preference_v6.is_none()
+            && (looks <= EARLY_LOOKS || looks % LATER_LOOKS == 0)
             && let Some((id, _)) = self::service(Family::V6)?
         {
             preference_v6 = Some(Preference::new(&id)?);

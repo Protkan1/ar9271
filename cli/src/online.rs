@@ -4,7 +4,7 @@ use std::io;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ar9271_core::eeprom::Eeprom;
 use ar9271_core::station::{self, Offer, Station, StationError};
@@ -34,6 +34,7 @@ const TRIES: u32 = 4;
 const SILENCE: Duration = Duration::from_secs(1);
 /// Frames taken from one side before the other gets its turn.
 const BATCH: usize = 32;
+const SHORTEST_NAP: Duration = Duration::from_secs(20);
 const BUSY: Duration = Duration::from_millis(200);
 const WAIT_BUSY: Duration = Duration::from_millis(1);
 const WAIT_IDLE: Duration = Duration::from_millis(5);
@@ -196,6 +197,44 @@ fn search(known: &[Secret], once: bool) -> Result<Option<(Network, &Secret)>, St
     Ok(None)
 }
 
+/// Date and time for the log.
+fn clock() -> String {
+    // SAFETY: both pointers are to local variables, and an all-zero `tm` is
+    // valid.
+    let t = unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut t: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&raw const now, &raw mut t);
+        t
+    };
+    format!(
+        "{:02}.{:02}. {:02}:{:02}:{:02}",
+        t.tm_mday,
+        t.tm_mon + 1,
+        t.tm_hour,
+        t.tm_min,
+        t.tm_sec
+    )
+}
+
+/// Notices when the Mac slept: `Instant` stands still then.
+struct Nap(SystemTime, Instant);
+
+impl Nap {
+    fn new() -> Self {
+        Nap(SystemTime::now(), Instant::now())
+    }
+
+    fn over(&mut self) -> Option<Duration> {
+        let slept = self.0.elapsed().ok()?.checked_sub(self.1.elapsed())?;
+        if slept < SHORTEST_NAP {
+            return None;
+        }
+        *self = Nap::new();
+        Some(slept)
+    }
+}
+
 enum Lost {
     Network(StationError),
     Bridge(io::Error),
@@ -212,6 +251,7 @@ fn keep_online(bridge: &mut Bridge, mut network: Network, secret: &Secret) {
         if narrow && let Some(ht) = &mut network.heard.beacon.high_throughput {
             ht.second = None;
         }
+        println!("[{}]", clock());
         match join(&network, secret, Offer::FULL, false) {
             Ok(Ok((mut station, eeprom))) => {
                 let started = Instant::now();
@@ -240,12 +280,12 @@ fn keep_online(bridge: &mut Bridge, mut network: Network, secret: &Secret) {
                 match result {
                     Ok(()) => return,
                     Err(Lost::Bridge(e)) => {
-                        println!("Ağ arabirimi kapandı: {e}");
+                        println!("[{}] Ağ arabirimi kapandı: {e}", clock());
                         return;
                     }
                     Err(Lost::Network(e)) => {
                         log::error!("connection lost: {e}");
-                        println!("Bağlantı koptu: {}", explain(&e));
+                        println!("[{}] Bağlantı koptu: {}", clock(), explain(&e));
                     }
                 }
             }
@@ -285,10 +325,19 @@ fn keep_online(bridge: &mut Bridge, mut network: Network, secret: &Secret) {
 fn serve(station: &mut Station<Adapter>, bridge: &mut Bridge, eeprom: &Eeprom) -> Result<(), Lost> {
     let mut last_frame = Instant::now();
     let mut last_restart = Instant::now();
+    let mut nap = Nap::new();
     while !stopped() {
+        if let Some(slept) = nap.over() {
+            println!(
+                "[{}] Mac yaklaşık {} dakika uyumuş.",
+                clock(),
+                slept.as_secs().div_ceil(60)
+            );
+        }
         if station.silence() > SILENCE && last_restart.elapsed() > SILENCE {
             println!(
-                "Modem {} ms duyulmadı, telsiz yeniden başlatılıyor.",
+                "[{}] Modem {} ms duyulmadı, telsiz yeniden başlatılıyor.",
+                clock(),
                 station.silence().as_millis()
             );
             station.restart_radio(eeprom).map_err(Lost::Network)?;

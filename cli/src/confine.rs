@@ -6,7 +6,7 @@
 
 use std::ffi::{CStr, c_char, c_int};
 use std::net::TcpListener;
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::ptr;
 use std::{fs, io};
 
@@ -17,6 +17,8 @@ const PROFILE: &CStr = c"(version 1)
 (deny network*)
 (deny process-fork)
 (deny process-exec*)
+(deny signal)
+(allow signal (target self))
 (deny file-write*)
 (deny file-read* (subpath \"/Users\") (subpath \"/Volumes\")
     (subpath \"/private/tmp\") (subpath \"/private/var/folders\"))
@@ -48,11 +50,21 @@ pub fn confine() -> io::Result<()> {
 /// For the tests: what is still possible afterwards.
 pub fn check() -> ExitCode {
     let file = "/private/tmp/ar9271-confined";
+    // Ends by itself when its input closes.
+    let other = Command::new("/bin/cat").stdin(Stdio::piped()).spawn();
+    let Ok(other) = other else {
+        return ExitCode::FAILURE;
+    };
     let attempts = || {
         [
             ("users", fs::read_dir("/Users").is_ok()),
             ("write", fs::write(file, "x").is_ok()),
             ("network", TcpListener::bind("127.0.0.1:0").is_ok()),
+            (
+                "signal",
+                // SAFETY: means nothing to a process that runs.
+                unsafe { libc::kill(other.id() as libc::pid_t, libc::SIGCONT) } == 0,
+            ),
             ("program", Command::new("/usr/bin/true").status().is_ok()),
         ]
     };

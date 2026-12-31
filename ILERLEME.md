@@ -39,6 +39,13 @@
   - IPv6 (0.6.0, gerçek macOS'ta sahte modemle geçti: adres, varsayılan yol, 60 MB indirme; donanımda henüz denenmedi):
     - IPv4 hazır olduktan sonra `AUTOMATIC-V6` ile açılıyor; olmazsa IPv4 etkilenmiyor. Yalnızca IPv6 veren ağlar desteklenmiyor.
     - IPv6'da NAT yok: modem süzmüyorsa Mac'e dışarıdan doğrudan ulaşılabilir. Port taraması IPv6 adresini de kapsamalı.
+  - Yetkili kısmın incelemesi, 2. tur (0.6.1, WPA3 ve IPv6 eklendikten sonra). Root yetkisi kaptıracak bir açık bulunmadı. Düzeltilenler:
+    - Günlük olduğu gibi terminale basılıyordu. Ele geçirilmiş bir sürücü oraya terminali yönlendiren gizli karakterler yazabilirdi; artık ayıklanıyor.
+    - Günlüğün boyu yalnızca açılışta denetleniyordu, çalışırken diski doldurabilirdi. Artık dakikada bir.
+    - Yazma sırasında elektrik kesilirse `.new` uzantılı bir kopya, içinde anahtarla, kaldırmadan sonra da kalabilirdi.
+    - Sürücü artık aynı kullanıcıyla çalışan başka süreçlere sinyal yollayamıyor.
+    - IPv6 vermeyen ağlarda 5 saniyede bir yapılan arama seyrekleştirildi.
+  - Günlükte artık tarih ve saat var, Mac'in uyuduğu da yazılıyor. IPv6 donanımda çalıştı; hız 81,3 / 50,5 Mbps (01.01.2027). Bir kez "neden 6" ile kopma görüldü, 2 saniyede geri geldi, nedeni henüz bilinmiyor.
   - Bilinen kalan riskler: güncellemenin güvenliği GitHub hesabına bağlı (HTTPS ve SHA-256 var, ayrı bir imza yok). Kullanıcı hesabında çalışan kötü bir program `sudo` parolasını her programda olduğu gibi burada da kandırarak alabilir. Sürücü, bağlanacağı ağı seçebilmek için kayıtlı ağların anahtarlarının hepsini alıyor.
 - **Aşama 7: geçti (31.12.2026).** Mac yeniden başlayınca kendiliğinden bağlanıyor. `ar9271 install` ve `ar9271 uninstall`.
   - Komutlar: `scan`, `connect`, `disconnect`, `status`, `forget`. Hizmetle yalnızca yöneticilerin açabildiği bir soket üzerinden konuşuyorlar. Birden çok ağ kaydedilebiliyor. Bağlıyken tarama bağlantıyı koparmadan yapılıyor (donanımda henüz denenmedi).

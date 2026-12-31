@@ -47,9 +47,10 @@ const ICON_LABEL: &str = "io.github.ar9271.icon";
 const ICON_PLIST: &str = "/Library/LaunchAgents/io.github.ar9271.icon.plist";
 /// launchd opens it as root. Only root can change what is there.
 const LOG: &str = "/Library/Logs/ar9271.log";
-/// More is thrown away when the service starts.
+/// More is thrown away.
 const MAX_LOG: u64 = 1_000_000;
-const LOG_LINES: usize = 30;
+const LOG_LINES: usize = 40;
+const LOG_CHECK: Duration = Duration::from_secs(60);
 const NETWORKS: &str = "/Library/Application Support/ar9271.networks";
 /// Passwords of the WPA3 networks among them. Apart, so that an earlier
 /// version can still read the other file.
@@ -159,7 +160,8 @@ pub fn show_log() -> Result<bool, Error> {
     };
     let lines: Vec<_> = log.lines().collect();
     for line in &lines[lines.len().saturating_sub(LOG_LINES)..] {
-        println!("{line}");
+        // The driver writes there too, and must not steer this terminal.
+        println!("{}", readable(line.as_bytes()));
     }
     Ok(true)
 }
@@ -259,6 +261,8 @@ pub fn uninstall_root() -> ExitCode {
             PLIST, ICON_PLIST, PROGRAM, PREVIOUS, NETWORKS, PASSWORDS, OLD_KEY, LOG, SOCKET,
         ] {
             let _ = fs::remove_file(file);
+            // Left behind if the power went during `write`.
+            let _ = fs::remove_file(format!("{file}.new"));
         }
         if fs::read_link(LINK).is_ok_and(|to| to == Path::new(PROGRAM)) {
             let _ = fs::remove_file(LINK);
@@ -337,7 +341,7 @@ fn write(path: &str, mode: u32, content: &[u8]) -> io::Result<()> {
         .mode(mode)
         .open(&new)?;
     file.write_all(content)?;
-    fs::set_permissions(&new, Permissions::from_mode(mode))?;
+    file.set_permissions(Permissions::from_mode(mode))?;
     // Before the old one goes, in case the power does.
     file.sync_all()?;
     fs::rename(&new, path)
@@ -862,11 +866,12 @@ pub fn daemon() -> ExitCode {
         // SAFETY: the handler only uses atomics and `shutdown`.
         unsafe { libc::signal(signal, handler as libc::sighandler_t) };
     }
-    if fs::metadata(LOG).is_ok_and(|m| m.len() > MAX_LOG)
-        && let Ok(log) = OpenOptions::new().write(true).open(LOG)
-    {
-        let _ = log.set_len(0);
-    }
+    thread::spawn(|| {
+        loop {
+            limit_log();
+            sleep(LOG_CHECK);
+        }
+    });
     Pair::destroy();
     let networks = load().unwrap_or_else(|e| {
         println!("HATA: kayıtlı ağlar okunamadı: {e}");
@@ -896,10 +901,20 @@ pub fn daemon() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Whatever is written there, it does not fill the disk. launchd opened it
+/// for appending, so writing goes on at the new end.
+fn limit_log() {
+    if fs::metadata(LOG).is_ok_and(|m| m.len() > MAX_LOG)
+        && let Ok(log) = OpenOptions::new().write(true).open(LOG)
+    {
+        let _ = log.set_len(0);
+    }
+}
+
 /// Only administrators can open it, from the first moment on.
 fn listen() -> io::Result<UnixListener> {
     let _ = fs::remove_file(SOCKET);
-    // SAFETY: no preconditions. No other thread runs yet.
+    // SAFETY: no preconditions. No other thread creates files yet.
     let mask = unsafe { libc::umask(0o177) };
     let listener = UnixListener::bind(SOCKET);
     // SAFETY: as above.

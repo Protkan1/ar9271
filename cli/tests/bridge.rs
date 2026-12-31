@@ -536,6 +536,10 @@ fn the_service_comes_and_goes() {
     assert!(ask(Kind::Network, &weaker).1.contains("sahte"));
     // The password is there, but not for everybody.
     let passwords = "/Library/Application Support/ar9271.passwords";
+    println!(
+        "{}",
+        output("/bin/ls", &["-ld", "/Library/Application Support"])
+    );
     let error = std::fs::read(passwords).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     assert!(run("status").contains("Kayıtlı ağlar: test network"));
