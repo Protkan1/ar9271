@@ -618,8 +618,11 @@ impl Service {
         let answer = match kind {
             Kind::Status => {
                 // A client that does not read must not hold the state up.
-                let networks = self.lock().networks.iter().map(|n| n.ssid.clone());
-                for ssid in networks.collect::<Vec<_>>() {
+                let known: Vec<_> = {
+                    let state = self.lock();
+                    state.networks.iter().map(|n| n.ssid.clone()).collect()
+                };
+                for ssid in known {
                     write_record(stream, Kind::Network, &ssid)?;
                 }
                 Ok(self.status())
