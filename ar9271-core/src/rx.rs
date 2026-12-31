@@ -149,6 +149,8 @@ pub struct Beacon {
     pub security: Security,
     /// Body of the RSN element.
     pub rsn: Option<Vec<u8>>,
+    /// Body of its extension element.
+    pub rsn_extension: Option<Vec<u8>>,
     /// In units of 500 kbps; the highest bit marks required ones.
     pub rates: Vec<u8>,
     pub capabilities: u16,
@@ -209,6 +211,7 @@ impl Beacon {
                 Security::Open
             },
             rsn: None,
+            rsn_extension: None,
             rates: Vec::new(),
             capabilities: u16::from_le_bytes([frame[34], frame[35]]),
             protection: false,
@@ -233,6 +236,7 @@ impl Beacon {
                 (1 | 50, _) => beacon.rates.extend(body),
                 (42, [erp, ..]) => beacon.protection = erp & 0x02 != 0,
                 (48, _) => beacon.rsn = Some(body.to_vec()),
+                (244, _) => beacon.rsn_extension = Some(body.to_vec()),
                 (221, [0x00, 0x50, 0xf2, 0x01, ..]) => beacon.security = Security::Wpa,
                 _ => {}
             }

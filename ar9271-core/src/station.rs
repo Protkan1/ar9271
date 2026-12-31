@@ -1,10 +1,11 @@
-//! Joining a WPA2-Personal network and exchanging Ethernet frames with it.
+//! Joining a WPA2- or WPA3-Personal network and exchanging Ethernet frames with it.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use crate::bip::IntegrityKey;
 use crate::ccmp::{self, CcmpError, Key, RxKey, TxKey};
 use crate::chip::{Chip, Transport};
 use crate::eeprom::{Eeprom, Mac};
@@ -12,12 +13,22 @@ use crate::radio::Channel;
 use crate::regs::AR_D_GBL_IFS_SLOT;
 use crate::reorder::Reorder;
 use crate::rx::{Beacon, HighThroughput, Received, Stream};
+use crate::sae;
 use crate::tx::{self, MAX_IN_FLIGHT, Rates, TxCounters};
 use crate::usb::Error;
-use crate::wpa::{self, Action, ETHERTYPE_EAPOL, RSN_BODY, Supplicant, Unsupported};
+use crate::wpa::{
+    self, Action, Announced, DIRECT, ETHERTYPE_EAPOL, Method, Methods, Supplicant, Unsupported,
+};
 
 const TRIES: usize = 6;
 const REPLY_TIMEOUT: Duration = Duration::from_millis(300);
+/// The exchange of WPA3 is much work for a small processor.
+const SAE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long an access point may check whether we are still there from an
+/// earlier association, which it must not give up at a stranger's word.
+const STILL_THERE: Duration = Duration::from_secs(5);
+const QUERY_INTERVAL: Duration = Duration::from_millis(200);
+const QUERY_TIMEOUT: Duration = Duration::from_secs(1);
 /// Access points resend handshake messages about once a second.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 /// About 50 beacons.
@@ -59,6 +70,20 @@ const ADDBA_REQUEST: u8 = 0;
 const ADDBA_RESPONSE: u8 = 1;
 const DELBA: u8 = 2;
 const STATUS_DECLINED: u16 = 37;
+const STATUS_CHALLENGE_FAILED: u16 = 15;
+const STATUS_TRY_LATER: u16 = 30;
+const STATUS_TOKEN_REQUIRED: u16 = 76;
+const STATUS_DIRECT: u16 = 126;
+const ALGORITHM_SAE: u16 = 3;
+/// Extension element that holds a token.
+const TOKEN_ELEMENT: u8 = 93;
+
+/// Whether the other side is still there, in a protected frame.
+const SA_QUERY: u8 = 8;
+const SA_QUERY_REQUEST: u8 = 0;
+const SA_QUERY_RESPONSE: u8 = 1;
+/// "You are not authenticated", "you are not associated".
+const REASONS_UNKNOWN: [u16; 2] = [6, 7];
 /// Block acknowledgement at once rather than later; the only kind in use.
 const IMMEDIATE: u16 = 0x0002;
 const DELBA_FROM_SENDER: u16 = 0x0800;
@@ -100,6 +125,8 @@ const RATES: [u8; 12] = [2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108];
 const BASIC: u8 = 0x80;
 /// Stands among the rates, but says that stations need 802.11n.
 const NEEDS_802_11N: u8 = 0xff;
+/// The same for "hash to element".
+const NEEDS_DIRECT: u8 = 0xfb;
 const MIN_RATES: usize = 4;
 
 #[derive(Debug)]
@@ -164,6 +191,8 @@ impl std::error::Error for StationError {}
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counters {
     pub beacons: u64,
+    /// Management frames that only pretended to come from the access point.
+    pub forged: u64,
     pub signal_dbm: i32,
     /// Data frames delivered.
     pub received: u64,
@@ -229,6 +258,24 @@ enum Bundling {
     On(u64),
 }
 
+/// What may be used to join a network. Nothing at all is for networks
+/// without encryption, and then only for those.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Access {
+    /// WPA2. Left out, no WPA2 network with the same name is joined.
+    pub master_key: Option<Key<32>>,
+    /// WPA3, which is preferred.
+    pub password: Option<sae::Password>,
+}
+
+/// Asking the access point whether it really forgot us.
+struct Query {
+    id: [u8; 2],
+    since: Instant,
+    asked: Instant,
+    reason: u16,
+}
+
 pub struct Station<T> {
     chip: Chip<T>,
     channel: Channel,
@@ -241,7 +288,13 @@ pub struct Station<T> {
     offer: Offer,
     stream: Stream,
     /// None in a network without encryption.
+    method: Option<Method>,
     supplicant: Option<Supplicant>,
+    /// For management frames to everybody.
+    integrity_key: Option<IntegrityKey>,
+    query: Option<Query>,
+    /// Management frames that somebody waits for.
+    replies: Vec<(u8, Vec<u8>)>,
     /// Handshake messages answered.
     answers: usize,
     tx_key: Option<TxKey>,
@@ -262,7 +315,7 @@ pub struct Station<T> {
 
 /// Rates both sides have, or `None` if the network requires others.
 fn common_rates(network: &[u8]) -> Option<Vec<u8>> {
-    let known = |r: &u8| *r == NEEDS_802_11N || RATES.contains(&(r & !BASIC));
+    let known = |r: &u8| [NEEDS_802_11N, NEEDS_DIRECT].contains(r) || RATES.contains(&(r & !BASIC));
     if network.iter().any(|r| r & BASIC != 0 && !known(r)) {
         return None;
     }
@@ -274,14 +327,38 @@ fn common_rates(network: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Whether `Station::join` can work with this network.
-pub fn check(network: &Beacon) -> Result<(), StationError> {
-    match &network.rsn {
+pub fn check(network: &Beacon) -> Result<Methods, StationError> {
+    let methods = match &network.rsn {
         Some(rsn) => wpa::check_rsn(rsn).map_err(StationError::Unsupported)?,
-        None if network.is_open() => {}
+        None if network.is_open() => Methods {
+            psk: false,
+            sae: false,
+        },
         None => return Err(StationError::Unsupported(Unsupported::NoRsn)),
-    }
+    };
     common_rates(&network.rates).ok_or(StationError::Rates)?;
-    Ok(())
+    Ok(methods)
+}
+
+impl Access {
+    /// How to join a network, or `None` for not at all.
+    fn method(&self, network: &Beacon, offered: Methods) -> Option<Option<Method>> {
+        let nothing = self.master_key.is_none() && self.password.is_none();
+        if network.is_open() {
+            nothing.then_some(None)
+        } else if offered.sae && self.password.is_some() {
+            Some(Some(Method::Sae))
+        } else if offered.psk && self.master_key.is_some() {
+            Some(Some(Method::Psk))
+        } else {
+            None
+        }
+    }
+
+    /// Whether `Station::join` would try.
+    pub fn fits(&self, network: &Beacon) -> bool {
+        check(network).is_ok_and(|offered| self.method(network, offered).is_some())
+    }
 }
 
 fn random() -> [u8; 32] {
@@ -301,24 +378,17 @@ impl<T: Transport> Station<T> {
         chip: Chip<T>,
         own: Mac,
         network: Beacon,
-        master_key: Option<Key<32>>,
+        access: &Access,
         offer: Offer,
     ) -> Result<Self, (StationError, Chip<T>)> {
-        if let Err(e) = check(&network) {
-            return Err((e, chip));
-        }
-        // Never without encryption where a key was expected: anyone can use
-        // the name of a network.
-        let supplicant = match (master_key, &network.rsn) {
-            (Some(key), Some(rsn)) => Some(Supplicant::new(
-                key,
-                own,
-                network.bssid,
-                rsn.clone(),
-                random,
-            )),
-            (None, None) => None,
-            _ => return Err((StationError::OtherSecurity, chip)),
+        let offered = match check(&network) {
+            Ok(offered) => offered,
+            Err(e) => return Err((e, chip)),
+        };
+        // Never with less security than expected: anyone can use the name
+        // of a network.
+        let Some(method) = access.method(&network, offered) else {
+            return Err((StationError::OtherSecurity, chip));
         };
         let bundling = if offer.high_throughput && network.high_throughput.is_some() {
             Bundling::Asking(0, None)
@@ -329,7 +399,11 @@ impl<T: Transport> Station<T> {
             channel: chip.channel,
             bundling,
             next_sequence: 0,
-            supplicant,
+            method,
+            supplicant: None,
+            integrity_key: None,
+            query: None,
+            replies: Vec::new(),
             chip,
             own,
             network,
@@ -348,40 +422,66 @@ impl<T: Transport> Station<T> {
             rates: BTreeMap::new(),
             lost_before: 0,
         };
-        match station.associate() {
+        match station.associate(access) {
             Ok(()) => Ok(station),
             Err(e) => Err((e, station.chip)),
         }
     }
 
-    fn associate(&mut self) -> Result<(), StationError> {
+    fn associate(&mut self, access: &Access) -> Result<(), StationError> {
         let bssid = self.network.bssid;
         log::info!(
-            "network: capabilities {:#06x}, rates {:02x?}, RSN {:02x?}, protection {}",
+            "{:?} network: capabilities {:#06x}, rates {:02x?}, RSN {:02x?} {:02x?}, protection {}",
+            self.method,
             self.network.capabilities,
             self.network.rates,
             self.network.rsn,
+            self.network.rsn_extension,
             self.network.protection
         );
         self.chip.create_station(self.own)?;
         self.chip.set_bss(bssid, 0)?;
 
-        // Open system, first message.
-        let reply = self.request(FC_AUTH, FC_AUTH, &[0, 0, 1, 0, 0, 0], "authentication")?;
-        match (le16(&reply, 0), le16(&reply, 2), le16(&reply, 4)) {
-            (Some(0), Some(2), Some(0)) => {}
-            (.., status) => {
-                return Err(StationError::Refused {
-                    what: "authentication",
-                    status: status.unwrap_or(1),
-                });
+        let master_key = match self.method {
+            None => {
+                self.authenticate()?;
+                None
             }
+            Some(Method::Psk) => {
+                self.authenticate()?;
+                access.master_key.clone()
+            }
+            Some(Method::Sae) => {
+                let password = access.password.as_ref();
+                Some(self.prove(password.ok_or(StationError::OtherSecurity)?)?)
+            }
+        };
+        if let (Some(method), Some(key)) = (self.method, master_key) {
+            let announced = Announced {
+                rsn: self.network.rsn.clone().unwrap_or_default(),
+                extension: self.network.rsn_extension.clone(),
+            };
+            let how = (method, self.is_direct());
+            let new = Supplicant::new(how, key, self.own, bssid, announced, random);
+            self.supplicant = Some(new);
         }
         log::info!("authenticated");
 
         let rates = common_rates(&self.network.rates).ok_or(StationError::Rates)?;
         let request = self.association_request(&rates);
-        let reply = self.request(FC_ASSOC_REQUEST, FC_ASSOC_RESPONSE, &request, "association")?;
+        let deadline = Instant::now() + STILL_THERE;
+        let reply = loop {
+            let reply =
+                self.request(FC_ASSOC_REQUEST, FC_ASSOC_RESPONSE, &request, "association")?;
+            if le16(&reply, 2) != Some(STATUS_TRY_LATER) || Instant::now() >= deadline {
+                break reply;
+            }
+            log::info!("the access point still has an earlier association");
+            let next = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < next {
+                self.step(next, None)?;
+            }
+        };
         let (capabilities, id) = match (le16(&reply, 0), le16(&reply, 2), le16(&reply, 4)) {
             (Some(capabilities), Some(0), Some(id)) => (capabilities, id),
             (_, status, _) => {
@@ -398,7 +498,7 @@ impl<T: Transport> Station<T> {
         self.identify()?;
 
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-        while self.supplicant.is_some() && self.tx_key.is_none() {
+        while self.method.is_some() && self.tx_key.is_none() {
             let answered = self.answers > 0;
             match self.step(deadline, None) {
                 Ok(_) => {}
@@ -415,6 +515,104 @@ impl<T: Transport> Station<T> {
         }
         log::info!("keys installed");
         Ok(())
+    }
+
+    /// Open system authentication, which is a formality.
+    fn authenticate(&mut self) -> Result<(), StationError> {
+        let reply = self.request(FC_AUTH, FC_AUTH, &[0, 0, 1, 0, 0, 0], "authentication")?;
+        match (le16(&reply, 0), le16(&reply, 2), le16(&reply, 4)) {
+            (Some(0), Some(2), Some(0)) => Ok(()),
+            (.., status) => Err(StationError::Refused {
+                what: "authentication",
+                status: status.unwrap_or(1),
+            }),
+        }
+    }
+
+    /// Whether WPA3 uses "hash to element" here.
+    fn is_direct(&self) -> bool {
+        let extension = self.network.rsn_extension.as_deref();
+        let has = |e: &[u8]| e.first().is_some_and(|b| b & DIRECT != 0);
+        self.method == Some(Method::Sae) && extension.is_some_and(has)
+    }
+
+    /// Authentication of WPA3: both sides prove that they know the password.
+    fn prove(&mut self, password: &sae::Password) -> Result<Key<32>, StationError> {
+        const REFUSED: StationError = StationError::NoAnswer("WPA3");
+        let direct = self.is_direct();
+        let exchange = password.start(direct, self.own, self.network.bssid, random);
+        let exchange = exchange.ok_or(REFUSED)?;
+        let message = |sequence: u16, status: u16| {
+            [ALGORITHM_SAE, sequence, status]
+                .map(u16::to_le_bytes)
+                .concat()
+        };
+        let is = |body: &[u8], sequence| {
+            le16(body, 0) == Some(ALGORITHM_SAE) && le16(body, 2) == Some(sequence)
+        };
+        let refused = |status| {
+            Err(StationError::Refused {
+                what: "WPA3",
+                status,
+            })
+        };
+        let group = sae::GROUP.to_le_bytes();
+        let kind = if direct { STATUS_DIRECT } else { 0 };
+        let mut token: Vec<u8> = Vec::new();
+        let mut asked = 0;
+        let shared = loop {
+            let mut commit = message(1, kind);
+            commit.extend(group);
+            if direct {
+                commit.extend(exchange.commit());
+                if !token.is_empty() {
+                    commit.extend([255, token.len() as u8 + 1, TOKEN_ELEMENT]);
+                    commit.extend(&token);
+                }
+            } else {
+                commit.extend(&token);
+                commit.extend(exchange.commit());
+            }
+            let answer = |body: &[u8]| is(body, 1);
+            let reply = self.ask(FC_AUTH, FC_AUTH, |_| commit.clone(), answer, "WPA3 commit")?;
+            let status = le16(&reply, 4).unwrap_or(1);
+            let rest = &reply[6.min(reply.len())..];
+            if status == STATUS_TOKEN_REQUIRED && asked < 3 {
+                // It is busy, and wants to see that we get its answers.
+                asked += 1;
+                token = match rest {
+                    [_, _, 255, len, TOKEN_ELEMENT, t @ ..] if direct => {
+                        let len = usize::from(*len).saturating_sub(1);
+                        t.get(..len).unwrap_or(&[]).to_vec()
+                    }
+                    [_, _, t @ ..] if !direct => t.to_vec(),
+                    _ => return refused(status),
+                };
+                continue;
+            }
+            if status != kind {
+                return refused(status);
+            }
+            let theirs = rest.strip_prefix(&group);
+            let theirs = theirs.and_then(|r| r.get(..sae::COMMIT_LEN));
+            break exchange.answer(theirs.ok_or(REFUSED)?).map_err(|e| {
+                log::info!("commit refused: {e:?}");
+                REFUSED
+            })?;
+        };
+        // The counter tells repetitions apart.
+        let confirm = |attempt| [message(2, 0), shared.confirm(attempt).to_vec()].concat();
+        let answer = |body: &[u8]| is(body, 2);
+        let reply = self.ask(FC_AUTH, FC_AUTH, confirm, answer, "WPA3 confirm")?;
+        match le16(&reply, 4) {
+            Some(0) => {}
+            Some(STATUS_CHALLENGE_FAILED) => {
+                return Err(StationError::Handshake { answered: true });
+            }
+            status => return refused(status.unwrap_or(1)),
+        }
+        let key = shared.verify(&reply[6..]);
+        key.map_err(|_| StationError::Handshake { answered: true })
     }
 
     fn rates(&self) -> Result<Rates, StationError> {
@@ -531,7 +729,7 @@ impl<T: Transport> Station<T> {
     fn association_request(&self, rates: &[u8]) -> Vec<u8> {
         const LISTEN_INTERVAL: u16 = 10;
         let mut capabilities = CAPABILITY_ESS;
-        if self.supplicant.is_some() {
+        if self.method.is_some() {
             capabilities |= CAPABILITY_PRIVACY;
         }
         let mut wanted = CAPABILITY_SHORT_SLOT;
@@ -560,11 +758,14 @@ impl<T: Transport> Station<T> {
         if !more.is_empty() {
             element(50, more);
         }
-        if self.supplicant.is_some() {
-            element(48, &RSN_BODY);
+        if let Some(method) = self.method {
+            element(48, method.rsn_body());
         }
         if self.offer.high_throughput {
             element(45, &high_throughput(self.channel.is_wide()));
+        }
+        if self.is_direct() {
+            element(244, &[DIRECT]);
         }
         if self.offer.multimedia {
             element(221, &MULTIMEDIA);
@@ -580,13 +781,39 @@ impl<T: Transport> Station<T> {
         body: &[u8],
         what: &'static str,
     ) -> Result<Vec<u8>, StationError> {
+        self.ask(kind, answer, |_| body.to_vec(), |_| true, what)
+    }
+
+    /// The same with a new body for each attempt, and a condition for the
+    /// answer.
+    fn ask(
+        &mut self,
+        kind: u8,
+        answer: u8,
+        body: impl Fn(u16) -> Vec<u8>,
+        fits: impl Fn(&[u8]) -> bool,
+        what: &'static str,
+    ) -> Result<Vec<u8>, StationError> {
+        let patience = match self.method {
+            Some(Method::Sae) => SAE_TIMEOUT,
+            _ => REPLY_TIMEOUT,
+        };
+        // Answers to other questions; one may have come early, however.
+        self.replies.retain(|(k, _)| *k == answer);
         for attempt in 1..=TRIES {
-            self.send_management(kind, body)?;
-            let deadline = Instant::now() + REPLY_TIMEOUT;
-            while Instant::now() < deadline {
-                if let Some(body) = self.step(deadline, Some(answer))? {
-                    return Ok(body);
+            let mut deadline = Instant::now();
+            if !self.replies.iter().any(|(_, body)| fits(body)) {
+                self.send_management(kind, &body(attempt as u16))?;
+                deadline += patience;
+            }
+            loop {
+                if let Some(at) = self.replies.iter().position(|(_, body)| fits(body)) {
+                    return Ok(self.replies.remove(at).1);
                 }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                self.step(deadline, Some(answer))?;
             }
             log::info!(
                 "no answer to {what}, attempt {attempt}, {:?}",
@@ -596,10 +823,26 @@ impl<T: Transport> Station<T> {
         Err(StationError::NoAnswer(what))
     }
 
+    /// Whether management frames need protection, as they do with WPA3 once
+    /// there are keys.
+    fn is_protecting(&self) -> bool {
+        self.method == Some(Method::Sae) && self.tx_key.is_some()
+    }
+
     fn send_management(&mut self, kind: u8, body: &[u8]) -> Result<(), Error> {
         let bssid = self.network.bssid;
         let mut frame = header([kind, 0], bssid, self.own, bssid);
-        frame.extend(body);
+        let robust = matches!(kind, FC_ACTION | FC_DEAUTH | FC_DISASSOC);
+        if robust && self.is_protecting() {
+            let key = self.tx_key.as_mut();
+            let Some(protected) = key.and_then(|key| key.protect(&frame, body)) else {
+                // `transmit` reports that the numbers are used up.
+                return Ok(());
+            };
+            frame = protected;
+        } else {
+            frame.extend(body);
+        }
         self.chip.send_management(&frame)
     }
 
@@ -616,20 +859,15 @@ impl<T: Transport> Station<T> {
         }
     }
 
-    /// Handles whatever arrives within a short time. Returns the body of the
-    /// management frame `wanted`, if it came.
-    fn step(
-        &mut self,
-        deadline: Instant,
-        wanted: Option<u8>,
-    ) -> Result<Option<Vec<u8>>, StationError> {
+    /// Handles whatever arrives within a short time. Management frames of the
+    /// kind `wanted` go to `replies`.
+    fn step(&mut self, deadline: Instant, wanted: Option<u8>) -> Result<(), StationError> {
         let now = Instant::now();
         if let Some(last) = self.activity.last_step.replace(now) {
             let absence = &mut self.activity.longest_absence;
             *absence = (*absence).max(now - last);
         }
         self.chip.poll_events(now)?;
-        let mut found = None;
         if let Some(data) = self.chip.receive_data(deadline.min(now + EVENT_INTERVAL))? {
             self.activity.last_transfer = Some(Instant::now());
             for packet in self.stream.push(&data) {
@@ -643,9 +881,7 @@ impl<T: Transport> Station<T> {
                     self.counters.damaged += 1;
                     continue;
                 }
-                if let Some(body) = self.handle(rx, wanted)? {
-                    found = Some(body);
-                }
+                self.handle(rx, wanted)?;
             }
         }
         let now = Instant::now();
@@ -656,7 +892,7 @@ impl<T: Transport> Station<T> {
         if self.last_beacon.elapsed() > BEACON_TIMEOUT {
             return Err(StationError::BeaconsLost);
         }
-        Ok(found)
+        self.keep_asking()
     }
 
     fn count(&mut self, rx: &Received) {
@@ -678,23 +914,18 @@ impl<T: Transport> Station<T> {
         }
     }
 
-    fn handle(
-        &mut self,
-        rx: Received,
-        wanted: Option<u8>,
-    ) -> Result<Option<Vec<u8>>, StationError> {
+    fn handle(&mut self, rx: Received, wanted: Option<u8>) -> Result<(), StationError> {
+        const MAX_REPLIES: usize = 8;
         let frame = rx.frame;
         if frame.first() == Some(&FC_BLOCK_ACK_REQUEST) {
-            self.block_ack_request(&frame)?;
-            return Ok(None);
+            return self.block_ack_request(&frame);
         }
         if frame.len() < MANAGEMENT_HEADER || frame[10..16] != self.network.bssid.0 {
-            return Ok(None);
+            return Ok(());
         }
         let kind = frame[0];
         if kind & TYPE_MASK == FC_DATA {
-            self.order(frame)?;
-            return Ok(None);
+            return self.order(frame);
         }
         if kind == FC_BEACON {
             self.last_beacon = Instant::now();
@@ -704,22 +935,101 @@ impl<T: Transport> Station<T> {
                 self.network.protection = beacon.protection;
                 self.follow(beacon.high_throughput)?;
             }
-            return Ok(None);
+            return Ok(());
         }
         let to_us = frame[4..10] == self.own.0;
-        let body = &frame[MANAGEMENT_HEADER..];
         match kind {
-            FC_ACTION if to_us => {
-                self.block_ack_action(body)?;
-                Ok(None)
+            FC_ACTION if to_us => match self.genuine(&frame) {
+                Some(body) => self.action(&body),
+                None => Ok(()),
+            },
+            FC_DEAUTH | FC_DISASSOC if to_us || frame[4] & 1 != 0 => match self.genuine(&frame) {
+                Some(body) => Err(StationError::Disconnected {
+                    reason: le16(&body, 0).unwrap_or(0),
+                }),
+                None => self.doubt(&frame),
+            },
+            _ if to_us && Some(kind) == wanted && self.replies.len() < MAX_REPLIES => {
+                let body = frame[MANAGEMENT_HEADER..].to_vec();
+                self.replies.push((kind, body));
+                Ok(())
             }
-            FC_DEAUTH | FC_DISASSOC if to_us || frame[4] & 1 != 0 => {
-                Err(StationError::Disconnected {
-                    reason: le16(body, 0).unwrap_or(0),
-                })
+            _ => Ok(()),
+        }
+    }
+
+    /// Body of a management frame that could disturb the connection, unless
+    /// it should be protected and is not. With WPA2 anybody can send one.
+    fn genuine(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
+        if !self.is_protecting() {
+            let protected = frame[1] & PROTECTED != 0;
+            return (!protected).then(|| frame[MANAGEMENT_HEADER..].to_vec());
+        }
+        let body = if frame[4] & 1 != 0 {
+            let key = self.integrity_key.as_mut();
+            key.and_then(|key| key.open(frame)).map(<[u8]>::to_vec)
+        } else if frame[1] & PROTECTED != 0 {
+            let key = self.rx_key.as_mut();
+            key.and_then(|key| key.open(frame, MANAGEMENT_HEADER).ok())
+        } else {
+            None
+        };
+        if body.is_none() {
+            self.counters.forged += 1;
+        }
+        body
+    }
+
+    /// Somebody says that the access point does not know us. That is so
+    /// after it restarted, and then it cannot prove it. So ask it.
+    fn doubt(&mut self, frame: &[u8]) -> Result<(), StationError> {
+        let reason = le16(frame, MANAGEMENT_HEADER).unwrap_or(0);
+        let plain = frame[1] & PROTECTED == 0 && frame[4..10] == self.own.0;
+        if !plain || self.query.is_some() || !REASONS_UNKNOWN.contains(&reason) {
+            return Ok(());
+        }
+        log::info!("asking whether the access point still knows us");
+        let now = Instant::now();
+        let id = random();
+        let id = [id[0], id[1]];
+        self.query = Some(Query {
+            id,
+            since: now,
+            asked: now,
+            reason,
+        });
+        Ok(self.send_management(FC_ACTION, &[SA_QUERY, SA_QUERY_REQUEST, id[0], id[1]])?)
+    }
+
+    fn keep_asking(&mut self) -> Result<(), StationError> {
+        let Some(query) = &mut self.query else {
+            return Ok(());
+        };
+        if query.since.elapsed() >= QUERY_TIMEOUT {
+            return Err(StationError::Disconnected {
+                reason: query.reason,
+            });
+        }
+        if query.asked.elapsed() < QUERY_INTERVAL {
+            return Ok(());
+        }
+        query.asked = Instant::now();
+        let [a, b] = query.id;
+        Ok(self.send_management(FC_ACTION, &[SA_QUERY, SA_QUERY_REQUEST, a, b])?)
+    }
+
+    fn action(&mut self, body: &[u8]) -> Result<(), StationError> {
+        match *body {
+            // Without protection the answer would mean nothing.
+            [SA_QUERY, ..] if !self.is_protecting() => Ok(()),
+            [SA_QUERY, SA_QUERY_REQUEST, a, b, ..] => {
+                Ok(self.send_management(FC_ACTION, &[SA_QUERY, SA_QUERY_RESPONSE, a, b])?)
             }
-            _ if to_us && Some(kind) == wanted => Ok(Some(body.to_vec())),
-            _ => Ok(None),
+            [SA_QUERY, SA_QUERY_RESPONSE, a, b, ..] => {
+                self.query.take_if(|q| q.id == [a, b]);
+                Ok(())
+            }
+            _ => self.block_ack_action(body),
         }
     }
 
@@ -922,7 +1232,7 @@ impl<T: Transport> Station<T> {
 
         let protected = frame[1] & PROTECTED != 0;
         // Everything in the clear, or, with keys, only the handshake.
-        let open = self.supplicant.is_none();
+        let open = self.method.is_none();
         let body = if protected {
             let Some(id) = ccmp::key_id(frame, header_len) else {
                 return Ok(());
@@ -1016,6 +1326,7 @@ impl<T: Transport> Station<T> {
             reply,
             pairwise,
             group,
+            integrity,
         } = match supplicant.handle(message) {
             Ok(action) => action,
             Err(e) => {
@@ -1049,6 +1360,14 @@ impl<T: Transport> Station<T> {
                 self.counters.group_updates += 1;
             }
         }
+        if let Some(key) = integrity
+            && !self
+                .integrity_key
+                .as_ref()
+                .is_some_and(|k| k.same_key(key.key()))
+        {
+            self.integrity_key = Some(key);
+        }
         Ok(())
     }
 
@@ -1068,7 +1387,7 @@ impl<T: Transport> Station<T> {
     /// Sends an Ethernet frame, encrypted unless the network is open.
     pub fn send(&mut self, ethernet: &[u8]) -> Result<(), StationError> {
         self.ask_to_bundle()?;
-        self.transmit(ethernet, self.supplicant.is_some(), TID_DATA)
+        self.transmit(ethernet, self.method.is_some(), TID_DATA)
     }
 
     fn transmit(&mut self, ethernet: &[u8], protect: bool, tid: u8) -> Result<(), StationError> {
@@ -1164,7 +1483,8 @@ mod tests {
     use super::*;
     use crate::htc::{self, Message};
     use crate::radio::Second;
-    use crate::wpa::tests::Authenticator;
+    use crate::wpa::tests::{Authenticator, INTEGRITY};
+    use crate::wpa::{RSN_BODY, RSN_BODY_SAE};
 
     const AP: Mac = Mac([2, 0, 0, 0, 0, 2]);
     const STA: Mac = Mac([2, 0, 0, 0, 0, 1]);
@@ -1195,6 +1515,14 @@ mod tests {
         silent: bool,
         wide: bool,
         open: bool,
+        /// WPA3 with this password.
+        password: Option<sae::Password>,
+        /// Asks for tokens this often.
+        tokens: usize,
+        /// Turns this many associations down for now.
+        later: usize,
+        commits: usize,
+        exchange: Option<sae::Shared>,
     }
 
     impl FakeAp {
@@ -1203,7 +1531,7 @@ mod tests {
                 events: VecDeque::new(),
                 air: VecDeque::new(),
                 wmi: Vec::new(),
-                auth: Authenticator::new(master, AP, STA),
+                auth: Authenticator::new(Method::Psk, master, AP, STA),
                 lose: 0,
                 refuse: false,
                 lose_fourth: false,
@@ -1219,6 +1547,11 @@ mod tests {
                 silent: false,
                 wide: false,
                 open: false,
+                password: None,
+                tokens: 0,
+                later: 0,
+                commits: 0,
+                exchange: None,
             }
         }
 
@@ -1256,7 +1589,11 @@ mod tests {
         }
 
         fn third(&mut self) {
-            let third = self.auth.third(&RSN_BODY, 1, [9; 16]);
+            let rsn = match self.password {
+                Some(_) => RSN_BODY_SAE,
+                None => RSN_BODY,
+            };
+            let third = self.auth.third(&rsn, 1, [9; 16]);
             self.eapol(&third);
         }
 
@@ -1284,6 +1621,7 @@ mod tests {
             let body = &frame[24..];
             match frame[0] {
                 FC_AUTH | FC_ASSOC_REQUEST if self.lose > 0 => self.lose -= 1,
+                FC_AUTH if self.password.is_some() => self.prove(body),
                 FC_AUTH => {
                     assert_eq!(body, [0, 0, 1, 0, 0, 0]);
                     self.management(FC_AUTH, &[0, 0, 2, 0, 0, 0]);
@@ -1293,16 +1631,28 @@ mod tests {
                     want.extend(b"test");
                     want.extend([1, 8, 2, 4, 11, 22, 12, 18, 24, 36]);
                     want.extend([50, 4, 48, 72, 96, 108]);
+                    if self.later > 0 {
+                        self.later -= 1;
+                        self.management(FC_ASSOC_RESPONSE, &[0x11, 0x04, 30, 0]);
+                        return;
+                    }
                     if self.open {
                         want[0] = 0x01;
                     } else {
                         want.extend([48, 20]);
-                        want.extend(RSN_BODY);
+                        let sae = self.password.is_some();
+                        want.extend(if sae { RSN_BODY_SAE } else { RSN_BODY });
+                    }
+                    if self.auth.direct && !self.full_offer {
+                        want.extend([244, 1, DIRECT]);
                     }
                     if self.full_offer {
                         want[12..16].copy_from_slice(&[0x82, 0x84, 0x8b, 0x96]);
                         want.extend([45, 26]);
                         want.extend(high_throughput(self.wide));
+                        if self.auth.direct {
+                            want.extend([244, 1, DIRECT]);
+                        }
                         want.extend([221, 7]);
                         want.extend(MULTIMEDIA);
                     }
@@ -1324,10 +1674,61 @@ mod tests {
                     self.heard_data(&frame, 26);
                 }
                 FC_NULL => {}
-                FC_DEAUTH => {}
-                FC_ACTION => self.actions.push(body.to_vec()),
+                FC_DEAUTH | FC_ACTION => {
+                    let protected = frame[1] & PROTECTED != 0;
+                    let sae = self.password.is_some() && self.keys.is_some();
+                    assert_eq!(protected, sae);
+                    let body = match &mut self.keys {
+                        Some((_, key)) if protected => key.open(frame, 24).unwrap(),
+                        _ => body.to_vec(),
+                    };
+                    if frame[0] == FC_ACTION {
+                        self.actions.push(body);
+                    }
+                }
                 other => panic!("frame type {other:#x}"),
             }
+        }
+
+        /// The other side of the exchange of WPA3.
+        fn prove(&mut self, body: &[u8]) {
+            let password = self.password.clone().unwrap();
+            let direct = self.auth.direct;
+            let status = if direct { 126 } else { 0 };
+            assert_eq!(body[..2], [3, 0]);
+            if body[2] == 2 {
+                assert_eq!(body[4..6], [0, 0]);
+                let shared = self.exchange.as_ref().unwrap();
+                let Ok(master) = shared.verify(&body[6..]) else {
+                    self.management(FC_AUTH, &[3, 0, 2, 0, 15, 0]);
+                    return;
+                };
+                let confirm = shared.confirm(1);
+                self.auth = Authenticator::new(Method::Sae, *master, AP, STA);
+                self.auth.direct = direct;
+                let reply = [&[3, 0, 2, 0, 0, 0], &confirm[..]].concat();
+                self.management(FC_AUTH, &reply);
+                return;
+            }
+            assert_eq!(body[2..8], [1, 0, status, 0, 19, 0]);
+            self.commits += 1;
+            const TOKEN: &[u8] = b"token";
+            const ELEMENT: &[u8] = b"\xff\x06\x5dtoken";
+            if self.commits <= self.tokens {
+                let token = if direct { ELEMENT } else { TOKEN };
+                self.management(FC_AUTH, &[&[3, 0, 1, 0, 76, 0, 19, 0], token].concat());
+                return;
+            }
+            let theirs = match (self.tokens > 0, direct) {
+                (false, _) => &body[8..],
+                (true, true) => body[8..].strip_suffix(ELEMENT).unwrap(),
+                (true, false) => body[8..].strip_prefix(TOKEN).unwrap(),
+            };
+            let exchange = password.start(direct, AP, STA, random).unwrap();
+            self.exchange = Some(exchange.answer(theirs).unwrap());
+            let head = [3, 0, 1, 0, status, 0, 19, 0];
+            let reply = [&head, &exchange.commit()[..]].concat();
+            self.management(FC_AUTH, &reply);
         }
 
         fn heard_data(&mut self, frame: &[u8], header: usize) {
@@ -1424,10 +1825,18 @@ mod tests {
             channel: Some(6),
             security: crate::rx::Security::Wpa2,
             rsn: Some(RSN_BODY.to_vec()),
+            rsn_extension: None,
             rates: vec![0x82, 0x84, 0x8b, 0x96, 12, 18, 24, 36, 48, 72, 96, 108],
             capabilities: 0x0411,
             protection: false,
             high_throughput: None,
+        }
+    }
+
+    fn psk() -> Access {
+        Access {
+            master_key: Some(MASTER.into()),
+            password: None,
         }
     }
 
@@ -1436,14 +1845,7 @@ mod tests {
     }
 
     fn join_with(ap: FakeAp, offer: Offer) -> Result<Station<FakeAp>, StationError> {
-        Station::join(
-            Chip::for_tests(ap),
-            STA,
-            network(),
-            Some(MASTER.into()),
-            offer,
-        )
-        .map_err(|(e, _)| e)
+        Station::join(Chip::for_tests(ap), STA, network(), &psk(), offer).map_err(|(e, _)| e)
     }
 
     #[test]
@@ -1575,7 +1977,7 @@ mod tests {
         ap(&mut fake);
         let mut chip = Chip::for_tests(fake);
         chip.channel = Channel::new(6).unwrap().widen(Second::Above).unwrap();
-        let joined = Station::join(chip, STA, wide_network(), Some(MASTER.into()), Offer::FULL);
+        let joined = Station::join(chip, STA, wide_network(), &psk(), Offer::FULL);
         joined.map_err(|(e, _)| e).unwrap()
     }
 
@@ -1870,7 +2272,7 @@ mod tests {
         ap.full_offer = true;
         ap.open = true;
         let chip = Chip::for_tests(ap);
-        let joined = Station::join(chip, STA, open_network(), None, Offer::FULL);
+        let joined = Station::join(chip, STA, open_network(), &Access::default(), Offer::FULL);
         let mut station = joined.map_err(|(e, _)| e).unwrap();
         for len in 0..=1500 {
             let sent = [&HOST[..], &STA.0, &[8, 0], &vec![7; len]].concat();
@@ -1896,20 +2298,163 @@ mod tests {
         assert_eq!(station.receive(soon()).unwrap(), None);
     }
 
+    fn sae_network(direct: bool) -> Beacon {
+        Beacon {
+            security: crate::rx::Security::Wpa3,
+            rsn: Some(RSN_BODY_SAE.to_vec()),
+            rsn_extension: direct.then(|| vec![DIRECT]),
+            ..wide_network()
+        }
+    }
+
+    fn sae_only(password: &[u8]) -> Access {
+        Access {
+            master_key: None,
+            password: Some(sae::Password::new(b"test", password)),
+        }
+    }
+
+    fn join_sae(
+        direct: bool,
+        password: &[u8],
+        change: impl Fn(&mut FakeAp),
+    ) -> Result<Station<FakeAp>, StationError> {
+        let mut ap = FakeAp::new(MASTER);
+        ap.full_offer = true;
+        ap.auth.direct = direct;
+        ap.password = sae_only(b"password").password;
+        change(&mut ap);
+        let chip = Chip::for_tests(ap);
+        let network = sae_network(direct);
+        Station::join(chip, STA, network, &sae_only(password), Offer::FULL).map_err(|(e, _)| e)
+    }
+
+    #[test]
+    fn wpa3() {
+        for direct in [false, true] {
+            let mut station = join_sae(direct, b"password", |ap| {
+                ap.tokens = 2;
+                ap.lose = 1;
+                ap.later = 1;
+            })
+            .unwrap();
+            station.chip.transport.deliver(false, b"hello");
+            station.chip.transport.deliver(true, b"everybody");
+            assert!(
+                station
+                    .receive(soon())
+                    .unwrap()
+                    .unwrap()
+                    .ends_with(b"hello")
+            );
+            assert!(
+                station
+                    .receive(soon())
+                    .unwrap()
+                    .unwrap()
+                    .ends_with(b"everybody")
+            );
+            let sent = [&HOST[..], &STA.0, &[8, 0], b"out"].concat();
+            station.send(&sent).unwrap();
+            // The request for bundles is protected, which `heard` checks.
+            let ap = station.leave().transport;
+            assert_eq!(ap.got.len(), 1);
+            assert_eq!(ap.actions[0][..2], [BLOCK_ACK, ADDBA_REQUEST]);
+
+            let wrong = join_sae(direct, b"passw0rd", |_| {}).err();
+            assert!(matches!(
+                wrong,
+                Some(StationError::Handshake { answered: true })
+            ));
+        }
+    }
+
+    #[test]
+    fn forged_goodbyes_are_ignored() {
+        let mut station = join_sae(true, b"password", |_| {}).unwrap();
+        let to_all = [header([FC_DEAUTH, 0], Mac([0xff; 6]), AP, AP), vec![2, 0]].concat();
+        let ap = &mut station.chip.transport;
+        ap.management(FC_DEAUTH, &[2, 0]);
+        ap.management(FC_DISASSOC, &[8, 0]);
+        ap.transmit(&to_all);
+        let old = crate::bip::protect(&INTEGRITY, 4, 7, &to_all);
+        ap.transmit(&old);
+        let wrong = crate::bip::protect(&[5; 16], 4, 8, &to_all);
+        ap.transmit(&wrong);
+        ap.management(FC_ACTION, &[BLOCK_ACK, ADDBA_REQUEST, 1, 2, 16, 0, 0, 0, 0]);
+        assert_eq!(station.receive(soon()).unwrap(), None);
+        assert_eq!(station.counters().forged, 6);
+        assert!(station.chip.transport.actions.is_empty());
+
+        // "I do not know you": we ask, and the access point does.
+        station.chip.transport.management(FC_DEAUTH, &[6, 0]);
+        assert_eq!(station.receive(soon()).unwrap(), None);
+        let asked = station.chip.transport.actions[0].clone();
+        assert_eq!(asked[..2], [SA_QUERY, SA_QUERY_REQUEST]);
+        let protected = |ap: &mut FakeAp, kind: u8, body: &[u8]| {
+            let header = header([kind, 0], STA, AP, AP);
+            let key = &mut ap.keys.as_mut().unwrap().0;
+            let frame = key.protect(&header, body).unwrap();
+            ap.transmit(&frame);
+        };
+        let ap = &mut station.chip.transport;
+        protected(
+            ap,
+            FC_ACTION,
+            &[SA_QUERY, SA_QUERY_RESPONSE, asked[2], asked[3]],
+        );
+        // It asks as well.
+        protected(ap, FC_ACTION, &[SA_QUERY, SA_QUERY_REQUEST, 1, 2]);
+        station
+            .receive(Instant::now() + QUERY_TIMEOUT * 3 / 2)
+            .unwrap();
+        assert!(station.query.is_none());
+        let last = station.chip.transport.actions.last().unwrap();
+        assert_eq!(last[..], [SA_QUERY, SA_QUERY_RESPONSE, 1, 2]);
+
+        // Now it does not answer.
+        station.chip.transport.management(FC_DEAUTH, &[7, 0]);
+        let gone = station.receive(Instant::now() + QUERY_TIMEOUT * 2);
+        assert!(matches!(
+            gone,
+            Err(StationError::Disconnected { reason: 7 })
+        ));
+
+        // Genuine ones count.
+        let mut station = join_sae(true, b"password", |_| {}).unwrap();
+        let real = crate::bip::protect(&INTEGRITY, 4, 8, &to_all);
+        station.chip.transport.transmit(&real);
+        let gone = station.receive(soon());
+        assert!(matches!(
+            gone,
+            Err(StationError::Disconnected { reason: 2 })
+        ));
+        let mut station = join_sae(false, b"password", |_| {}).unwrap();
+        protected(&mut station.chip.transport, FC_DISASSOC, &[8, 0]);
+        let gone = station.receive(soon());
+        assert!(matches!(
+            gone,
+            Err(StationError::Disconnected { reason: 8 })
+        ));
+    }
+
     /// Somebody uses the name of a known network without its encryption.
     #[test]
     fn a_key_is_never_dropped() {
-        let refused = |network: Beacon, key: Option<Key<32>>| {
+        let refused = |network: Beacon, access: &Access| {
             let chip = Chip::for_tests(FakeAp::new(MASTER));
-            let Err((e, chip)) = Station::join(chip, STA, network, key, Offer::FULL) else {
+            let Err((e, chip)) = Station::join(chip, STA, network, access, Offer::FULL) else {
                 panic!("joined");
             };
             // Not even a word was said.
             assert!(chip.transport.wmi.is_empty());
             matches!(e, StationError::OtherSecurity)
         };
-        assert!(refused(open_network(), Some(MASTER.into())));
-        assert!(refused(network(), None));
+        assert!(refused(open_network(), &psk()));
+        assert!(refused(network(), &Access::default()));
+        // WPA3 is known, WPA2 is there; and the other way round.
+        assert!(refused(network(), &sae_only(b"password")));
+        assert!(refused(sae_network(false), &psk()));
     }
 
     #[test]

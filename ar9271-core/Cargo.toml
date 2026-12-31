@@ -11,7 +11,10 @@ nusb.workspace = true
 aes = { version = "0.8", features = ["zeroize"] }
 aes-kw = "0.2"
 ccm = "0.5"
+cmac = "0.7"
 getrandom = "0.3"
 hmac = "0.12"
+p256 = { version = "0.14", default-features = false, features = ["arithmetic", "hash2curve"] }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 sha1 = "0.10"
+sha2 = "0.10"

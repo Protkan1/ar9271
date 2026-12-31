@@ -29,8 +29,9 @@ use zeroize::Zeroizing;
 
 use crate::bridge::{Kind, as_root, read_record, write_record};
 use crate::connect::{finish, join, pick};
-use crate::control::{Nearby, Secret};
+use crate::control::Nearby;
 use crate::helper::{Pair, address, from_stdin, is_root, parse_mac, relay, system};
+use crate::secret::{Lock, PASSWORD_LEN, Secret};
 
 const LABEL: &str = "io.github.ar9271";
 const TARGET: &str = "system/io.github.ar9271";
@@ -50,6 +51,11 @@ const LOG: &str = "/Library/Logs/ar9271.log";
 const MAX_LOG: u64 = 1_000_000;
 const LOG_LINES: usize = 30;
 const NETWORKS: &str = "/Library/Application Support/ar9271.networks";
+/// Passwords of the WPA3 networks among them. Apart, so that an earlier
+/// version can still read the other file.
+const PASSWORDS: &str = "/Library/Application Support/ar9271.passwords";
+/// Stands there in place of a key.
+const SEE_PASSWORDS: [u8; 32] = [0; 32];
 /// The first version's only network.
 const OLD_KEY: &str = "/Library/Application Support/ar9271.key";
 pub const SOCKET: &str = "/var/run/ar9271.sock";
@@ -104,20 +110,19 @@ pub fn install() -> Result<bool, Error> {
         println!("Zaten kurulu, bu sürüme güncelleniyor. Kayıtlı ağlar kalıyor.");
         Zeroizing::default()
     } else {
-        let Some((network, key)) = pick()? else {
+        let Some((network, secret)) = pick()? else {
             return Ok(false);
         };
-        if key.is_none() {
+        if secret.lock == Lock::Open {
             println!("HATA: ilk kurulum için parolası olan bir ağ seçin.");
             return Ok(false);
         }
         println!("\nParola deneniyor.");
-        let Ok((station, _)) = join(&network, key.clone(), Offer::FULL, false)? else {
+        let Ok((station, _)) = join(&network, &secret, Offer::FULL, false)? else {
             return Ok(false);
         };
         finish(station.leave());
-        let ssid = network.heard.beacon.ssid;
-        Secret { key, ssid }.to_bytes()
+        secret.to_bytes()
     };
 
     println!("\nŞimdi Wi-Fi'ın değil, bu Mac'in parolası sorulacak: kurulum için.");
@@ -251,7 +256,7 @@ pub fn uninstall_root() -> ExitCode {
         stop_service();
         // Each may be missing after an interrupted installation.
         for file in [
-            PLIST, ICON_PLIST, PROGRAM, PREVIOUS, NETWORKS, OLD_KEY, LOG, SOCKET,
+            PLIST, ICON_PLIST, PROGRAM, PREVIOUS, NETWORKS, PASSWORDS, OLD_KEY, LOG, SOCKET,
         ] {
             let _ = fs::remove_file(file);
         }
@@ -403,11 +408,27 @@ fn icon_plist() -> String {
 fn save(networks: &[Secret]) -> io::Result<()> {
     // Large enough from the start, since growing would leave copies behind.
     let mut data = Zeroizing::new(Vec::with_capacity(networks.len() * 65));
+    let mut passwords = Zeroizing::new(Vec::with_capacity(networks.len() * 98));
     for network in networks {
-        let Some(key) = &network.key else { continue };
+        let key = match &network.lock {
+            Lock::Open => continue,
+            Lock::Wpa2(key) => &**key,
+            Lock::Wpa3(password) => {
+                for part in [&network.ssid, &**password] {
+                    passwords.push(part.len() as u8);
+                    passwords.extend(part);
+                }
+                &SEE_PASSWORDS
+            }
+        };
         data.push((key.len() + network.ssid.len()) as u8);
-        data.extend(&key[..]);
+        data.extend(key);
         data.extend(&network.ssid);
+    }
+    if passwords.is_empty() {
+        let _ = fs::remove_file(PASSWORDS);
+    } else {
+        write(PASSWORDS, 0o600, &passwords)?;
     }
     write(NETWORKS, 0o600, &data)?;
     let _ = fs::remove_file(OLD_KEY);
@@ -417,29 +438,60 @@ fn save(networks: &[Secret]) -> io::Result<()> {
 fn load() -> io::Result<Vec<Secret>> {
     let data = match fs::read(NETWORKS) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let old = parse_saved(&Zeroizing::new(fs::read(OLD_KEY)?));
+            let old = parse_saved(&Zeroizing::new(fs::read(OLD_KEY)?), &[]);
             return old
                 .map(|s| vec![s])
                 .ok_or(io::ErrorKind::InvalidData.into());
         }
         data => Zeroizing::new(data?),
     };
-    parse_networks(&data).ok_or(io::ErrorKind::InvalidData.into())
+    let passwords = match fs::read(PASSWORDS) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Zeroizing::default(),
+        result => Zeroizing::new(result?),
+    };
+    parse_networks(&data, &passwords).ok_or(io::ErrorKind::InvalidData.into())
 }
 
-fn parse_saved(network: &[u8]) -> Option<Secret> {
+fn parse_saved(network: &[u8], passwords: &[u8]) -> Option<Secret> {
     let (key, ssid) = network.split_first_chunk::<32>()?;
-    (1..=32).contains(&ssid.len()).then(|| Secret {
-        key: Some((*key).into()),
+    if !(1..=32).contains(&ssid.len()) {
+        return None;
+    }
+    let lock = match *key {
+        SEE_PASSWORDS => Lock::Wpa3(find_password(passwords, ssid)?.to_vec().into()),
+        key => Lock::Wpa2(key.into()),
+    };
+    Some(Secret {
+        lock,
         ssid: ssid.to_vec(),
     })
 }
 
-fn parse_networks(mut data: &[u8]) -> Option<Vec<Secret>> {
+fn find_password<'a>(mut data: &'a [u8], ssid: &[u8]) -> Option<&'a [u8]> {
+    loop {
+        let mut part = || {
+            let (len, rest) = data.split_first()?;
+            let (part, rest) = rest.split_at_checked(usize::from(*len))?;
+            data = rest;
+            Some(part)
+        };
+        let (name, password) = (part()?, part()?);
+        if name == ssid {
+            return PASSWORD_LEN.contains(&password.len()).then_some(password);
+        }
+    }
+}
+
+fn parse_networks(mut data: &[u8], passwords: &[u8]) -> Option<Vec<Secret>> {
     let mut networks = Vec::new();
     while let Some((len, rest)) = data.split_first() {
         let (network, rest) = rest.split_at_checked(usize::from(*len))?;
-        networks.push(parse_saved(network)?);
+        match parse_saved(network, passwords) {
+            Some(secret) => networks.push(secret),
+            // Its password is lost, but the others are not.
+            None if network.starts_with(&SEE_PASSWORDS) => {}
+            None => return None,
+        }
         data = rest;
     }
     Some(networks)
@@ -475,16 +527,16 @@ struct State {
     looked: bool,
 }
 
-const IMITATION: &str = "bu adla kayıtlı, şifreli bir ağınız var. Aynı adla şifresiz yayın yapan \
-    bir ağ sahte olabilir, bu yüzden bağlanılmadı. Kendi ağınızın şifresini kaldırdıysanız önce \
-    kaydı silin: ar9271 forget";
+const IMITATION: &str = "bu adla daha güvenli bir ağınız kayıtlı. Aynı adla daha zayıf korunan \
+    bir ağ sahte olabilir, bu yüzden bağlanılmadı. Ağın ayarını siz değiştirdiyseniz önce kaydı \
+    silin: ar9271 forget";
 
 impl State {
-    /// A network without encryption that has the name of one with it. It must
-    /// not take its place in the list either.
+    /// A network with the name of a known one but less security. It must not
+    /// take its place in the list either.
     fn is_imitation(&self, network: &Secret) -> bool {
-        let real = |n: &Secret| n.ssid == network.ssid && n.key.is_some();
-        network.key.is_none() && self.networks.iter().any(real)
+        let mut known = self.networks.iter();
+        known.any(|n| n.ssid == network.ssid && network.lock.is_weaker_than(&n.lock))
     }
 
     fn remember(&mut self, network: Secret) {
@@ -624,9 +676,7 @@ impl Service {
                 if s.heard.len() < 256
                     && let Some(mut nearby) = Nearby::parse(data)
                 {
-                    let known =
-                        |n: &Secret| n.ssid == nearby.ssid && n.key.is_none() == nearby.open;
-                    nearby.known = s.networks.iter().any(known);
+                    nearby.known = s.networks.iter().any(|n| nearby.opens_with(n));
                     s.heard.push(nearby);
                 }
             }
@@ -741,7 +791,7 @@ impl Service {
         match state.verdict.take().filter(|_| answered) {
             Some(Ok(())) => {
                 state.disconnected = false;
-                let open = state.networks.first().is_some_and(|n| n.key.is_none());
+                let open = state.networks.first().is_some_and(|n| n.lock == Lock::Open);
                 Ok(match open {
                     true => format!("BAĞLANDI: {name}. Şifresiz olduğu için kaydedilmedi."),
                     false => format!("BAĞLANDI: {name}. Ağ kaydedildi."),
@@ -911,12 +961,26 @@ mod tests {
         data.extend([1; 33]);
         data.push(64);
         data.extend([2; 64]);
-        let networks = parse_networks(&data).unwrap();
+        let networks = parse_networks(&data, &[]).unwrap();
         assert_eq!(networks.len(), 2);
         assert_eq!(networks[1].ssid, [2; 32]);
         for len in 1..data.len() {
-            assert_eq!(parse_networks(&data[..len]).is_some(), len == 34);
+            assert_eq!(parse_networks(&data[..len], &[]).is_some(), len == 34);
         }
-        assert!(parse_networks(&[]).is_some_and(|n| n.is_empty()));
+        assert!(parse_networks(&[], &[]).is_some_and(|n| n.is_empty()));
+
+        // The second one is WPA3.
+        let mut data = vec![33];
+        data.extend([1; 33]);
+        data.push(36);
+        data.extend(SEE_PASSWORDS);
+        data.extend(b"home");
+        let passwords = b"\x04cafe\x09password1\x04home\x09password2";
+        let networks = parse_networks(&data, passwords).unwrap();
+        assert!(networks[1].lock == Lock::Wpa3(b"password2".to_vec().into()));
+        for len in 0..passwords.len() {
+            let left = parse_networks(&data, &passwords[..len]).unwrap();
+            assert_eq!(left.len(), 1);
+        }
     }
 }

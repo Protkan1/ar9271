@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::io::{Write, stdin, stdout};
 use std::time::{Duration, Instant};
 
-use ar9271_core::ccmp::Key;
 use ar9271_core::chip::Chip;
 use ar9271_core::eeprom::{Eeprom, Mac};
 use ar9271_core::radio::Channel;
@@ -13,6 +12,7 @@ use ar9271_core::usb::{Adapter, Error};
 use ar9271_core::wpa;
 use zeroize::Zeroizing;
 
+use crate::secret::{Kinds, Lock, PASSWORD_LEN, Secret, ask_lock};
 use crate::{DWELL, Heard, listen, start};
 
 const CALIBRATION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -25,7 +25,7 @@ pub struct Network {
 }
 
 /// Lets the user pick a network and asks for its password, if it has one.
-pub fn pick() -> Result<Option<(Network, Option<Key<32>>)>, Error> {
+pub fn pick() -> Result<Option<(Network, Secret)>, Error> {
     println!("Ağlar aranıyor...");
     let (mut chip, eeprom) = start(1)?;
     let mut list = listen(&mut chip, &eeprom, DWELL, true)?;
@@ -34,22 +34,15 @@ pub fn pick() -> Result<Option<(Network, Option<Key<32>>)>, Error> {
 
     let mut names = HashSet::new();
     list.retain(|n| {
-        let name = (n.beacon.ssid.clone(), n.beacon.is_open());
+        let name = (n.beacon.ssid.clone(), Kinds::from(&n.beacon));
         !n.beacon.ssid.is_empty() && names.insert(name)
     });
     let Some(network) = choose(list) else {
         return Ok(None);
     };
-    let master_key = if network.beacon.is_open() {
-        if !accept_open() {
-            return Ok(None);
-        }
-        None
-    } else {
-        let Some(key) = ask_key(&network.beacon.ssid) else {
-            return Ok(None);
-        };
-        Some(key)
+    let ssid = network.beacon.ssid.clone();
+    let Some(lock) = ask_lock((&network.beacon).into(), &ssid) else {
+        return Ok(None);
     };
 
     let own = eeprom.mac();
@@ -58,7 +51,7 @@ pub fn pick() -> Result<Option<(Network, Option<Key<32>>)>, Error> {
             heard: network,
             own,
         },
-        master_key,
+        Secret { lock, ssid },
     )))
 }
 
@@ -74,7 +67,7 @@ pub fn nearby() -> Result<(Vec<Heard>, Mac), Error> {
 /// Joins a network, or tells why that failed.
 pub fn join(
     network: &Network,
-    master_key: Option<Key<32>>,
+    secret: &Secret,
     offer: Offer,
     calibrated: bool,
 ) -> Result<Result<(Station<Adapter>, Eeprom), String>, Error> {
@@ -90,13 +83,10 @@ pub fn join(
     if calibrated {
         calibrate(&mut chip)?;
     }
+    let access = secret.access();
     let started = Instant::now();
     let mac = eeprom.mac();
-    let encryption = match master_key {
-        Some(_) => "WPA2 anahtarları kuruldu",
-        None => "ŞİFRESİZ",
-    };
-    let station = match Station::join(chip, mac, network.beacon.clone(), master_key, offer) {
+    let station = match Station::join(chip, mac, network.beacon.clone(), &access, offer) {
         Ok(station) => station,
         Err((e, chip)) => {
             log::error!("join: {e}, {:?}", chip.tx_counters());
@@ -107,8 +97,12 @@ pub fn join(
         }
     };
     println!(
-        "BAĞLANDI ({} ms), {encryption}, {} MHz.",
+        "BAĞLANDI ({} ms), {}, {} MHz.",
         started.elapsed().as_millis(),
+        match &secret.lock {
+            Lock::Open => "ŞİFRESİZ".into(),
+            lock => format!("{} anahtarları kuruldu", lock.name()),
+        },
         if channel.is_wide() { 40 } else { 20 }
     );
     Ok(Ok((station, eeprom)))
@@ -205,7 +199,7 @@ pub fn accept_open() -> bool {
 }
 
 /// Asks for the password on the terminal, without showing or logging it.
-pub fn ask_key(ssid: &[u8]) -> Option<Key<32>> {
+pub fn ask_password() -> Option<Zeroizing<String>> {
     loop {
         let password = match rpassword::prompt_password("Wi-Fi parolası (yazarken görünmez): ") {
             Ok(p) if !p.is_empty() => Zeroizing::new(p),
@@ -215,10 +209,10 @@ pub fn ask_key(ssid: &[u8]) -> Option<Key<32>> {
                 return None;
             }
         };
-        if (8..=63).contains(&password.len()) {
-            return Some(wpa::master_key(password.as_bytes(), ssid));
+        if PASSWORD_LEN.contains(&password.len()) {
+            return Some(password);
         }
-        println!("WPA2 parolası 8 ile 63 karakter arasında olur. Vazgeçmek için boş bırakın.");
+        println!("Wi-Fi parolası 8 ile 63 karakter arasında olur. Vazgeçmek için boş bırakın.");
     }
 }
 
@@ -226,12 +220,12 @@ pub fn explain(e: &StationError) -> String {
     match e {
         StationError::Driver(e) => e.to_string(),
         StationError::Unsupported(u) => match u {
-            wpa::Unsupported::NoRsn => "WPA2 yok",
+            wpa::Unsupported::NoRsn => "WPA2 ya da WPA3 yok",
             wpa::Unsupported::GroupCipher | wpa::Unsupported::PairwiseCipher => {
                 "AES yerine eski TKIP şifrelemesi"
             }
-            wpa::Unsupported::KeyManagement => "WPA2 parolası yerine WPA3 ya da kurumsal giriş",
-            wpa::Unsupported::ManagementProtection => "zorunlu yönetim çerçevesi koruması",
+            wpa::Unsupported::KeyManagement => "parola yerine kurumsal giriş",
+            wpa::Unsupported::ManagementProtection => "desteklenmeyen bir WPA3 türü",
         }
         .into(),
         StationError::OtherSecurity => {

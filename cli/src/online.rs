@@ -15,8 +15,9 @@ use zeroize::Zeroizing;
 use crate::bridge::{Bridge, Kind, read_record, write_record};
 use crate::confine::confine;
 use crate::connect::{Network, explain, finish, join, nearby, pick};
-use crate::control::{Nearby, Secret};
+use crate::control::Nearby;
 use crate::helper::{from_stdin, is_root};
+use crate::secret::Secret;
 use crate::{SHORT_DWELL, listen, service};
 
 const RETRY_FIRST: Duration = Duration::from_secs(2);
@@ -73,7 +74,7 @@ pub fn connect() -> Result<bool, Error> {
         println!("HATA: önce bağlantıyı kesin: ar9271 disconnect");
         return Ok(false);
     }
-    let Some((network, key)) = pick()? else {
+    let Some((network, secret)) = pick()? else {
         return Ok(false);
     };
     println!("\nŞimdi Wi-Fi'ın değil, bu Mac'in parolası sorulacak: ağ arabirimi eklemek için.");
@@ -92,11 +93,7 @@ pub fn connect() -> Result<bool, Error> {
     };
     stop_on_signals();
     println!("Durdurmak için Control + C.");
-    let known = [Secret {
-        key,
-        ssid: network.heard.beacon.ssid.clone(),
-    }];
-    keep_online(&mut bridge, network, &known[0]);
+    keep_online(&mut bridge, network, &secret);
     println!("\nKapatılıyor, Mac kendi kartına dönüyor.");
     Ok(stopped())
 }
@@ -215,7 +212,7 @@ fn keep_online(bridge: &mut Bridge, mut network: Network, secret: &Secret) {
         if narrow && let Some(ht) = &mut network.heard.beacon.high_throughput {
             ht.second = None;
         }
-        match join(&network, secret.key.clone(), Offer::FULL, false) {
+        match join(&network, secret, Offer::FULL, false) {
             Ok(Ok((mut station, eeprom))) => {
                 let started = Instant::now();
                 let up = if announced {

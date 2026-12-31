@@ -12,7 +12,6 @@ use std::thread::{self, sleep};
 use std::time::Duration;
 
 use ar9271_core::rx::readable;
-use ar9271_core::wpa;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -28,7 +27,8 @@ use objc2_foundation::{
 use zeroize::Zeroizing;
 
 use crate::connect::OPEN_WARNING;
-use crate::control::{self, Nearby, Secret};
+use crate::control::{self, Nearby};
+use crate::secret::{Kinds, Lock, PASSWORD_LEN, Secret};
 use crate::service::PROGRAM;
 
 const POLL: Duration = Duration::from_secs(3);
@@ -46,8 +46,7 @@ const DEMO: bool = option_env!("AR9271_DEMO").is_some();
 enum Job {
     Look,
     Known(Vec<u8>),
-    /// Name and password, if it has one.
-    New(Vec<u8>, Option<Zeroizing<String>>),
+    New(Vec<u8>, Lock),
     Leave,
 }
 
@@ -115,14 +114,17 @@ define_class!(
             let Some(network) = network else { return };
             let job = if network.known {
                 Job::Known(network.ssid)
-            } else if network.open {
+            } else if network.kinds.open {
                 if !self.accept_open(&readable(&network.ssid)) {
                     return;
                 }
-                Job::New(network.ssid, None)
+                Job::New(network.ssid, Lock::Open)
             } else {
                 match self.ask_password(&readable(&network.ssid)) {
-                    Some(password) => Job::New(network.ssid, Some(password)),
+                    Some(password) => {
+                        let lock = Lock::new(network.kinds.wpa3, &password, &network.ssid);
+                        Job::New(network.ssid, lock)
+                    }
                     None => return,
                 }
             };
@@ -305,7 +307,7 @@ impl Icon {
         loop {
             let alert = self.alert(
                 &format!("“{name}” ağının parolası"),
-                "WPA2 parolası 8 ile 63 karakter arasında olur.",
+                "Wi-Fi parolası 8 ile 63 karakter arasında olur.",
             );
             let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(260.0, 24.0));
             let field =
@@ -318,7 +320,7 @@ impl Icon {
                 return None;
             }
             let password = Zeroizing::new(field.stringValue().to_string());
-            if (8..=63).contains(&password.len()) {
+            if PASSWORD_LEN.contains(&password.len()) {
                 return Some(password);
             }
         }
@@ -340,7 +342,7 @@ fn headline(state: &str) -> &str {
 }
 
 fn is_joined(state: &str, network: &Nearby) -> bool {
-    if network.open && !network.known {
+    if network.kinds.open && !network.known {
         // Perhaps only the name is the same.
         return false;
     }
@@ -356,7 +358,7 @@ fn entry(network: &Nearby) -> String {
         -75.. => "orta",
         _ => "zayıf",
     };
-    let more = match (network.usable, network.known, network.open) {
+    let more = match (network.usable, network.known, network.kinds.open) {
         (false, ..) => ", desteklenmiyor",
         (true, true, _) => ", kayıtlı",
         (true, false, true) => ", ŞİFRESİZ",
@@ -373,10 +375,7 @@ fn work(job: Job) -> News {
     let result = match job {
         Job::Look => return control::look().map_or_else(News::Problem, News::Networks),
         Job::Known(ssid) => control::join_known(&ssid),
-        Job::New(ssid, password) => {
-            let key = password.map(|p| wpa::master_key(p.as_bytes(), &ssid));
-            control::join_new(&Secret { key, ssid })
-        }
+        Job::New(ssid, lock) => control::join_new(&Secret { lock, ssid }),
         Job::Leave => control::leave(),
     };
     result.map_or_else(News::Problem, |_| News::Done)
@@ -448,12 +447,16 @@ pub fn run() -> ExitCode {
 }
 
 fn demo(news: &Sender<News>) {
-    let network = |name: &str, signal_dbm, usable, known, open| Nearby {
+    let network = |name: &str, signal_dbm, usable, known, open: bool| Nearby {
         signal_dbm,
         channel: 1,
         usable,
         known,
-        open,
+        kinds: Kinds {
+            open,
+            wpa2: !open,
+            wpa3: false,
+        },
         ssid: name.into(),
     };
     let networks = vec![
@@ -477,7 +480,7 @@ mod tests {
             channel: 11,
             usable: true,
             known,
-            open: false,
+            kinds: Kinds::default(),
             ssid: ssid.to_vec(),
         }
     }
