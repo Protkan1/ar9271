@@ -60,3 +60,9 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSTimer",
     "objc2-core-foundation",
 ] }
+
+# The simulated router answers pings.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+smoltcp = { version = "0.14", default-features = false, features = [
+    "auto-icmp-echo-reply",
+] }
