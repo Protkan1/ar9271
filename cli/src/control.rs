@@ -232,11 +232,14 @@ pub fn connect() -> Result<bool, Error> {
         Ok(list) => list,
         Err(e) => return tell(Err(e)),
     };
+    println!();
+    for n in list.iter().filter(|n| !n.usable) {
+        println!("  -  {}  [desteklenmiyor]", show(n));
+    }
     list.retain(|n| n.usable);
     if list.is_empty() {
         return tell(Err("bağlanılabilecek ağ duyulmadı".into()));
     }
-    println!();
     for (i, n) in list.iter().enumerate() {
         println!("{:>3}  {}", i + 1, show(n));
     }

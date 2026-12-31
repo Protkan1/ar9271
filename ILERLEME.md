@@ -28,6 +28,8 @@
   - Şifresiz ağlar (0.4.0, sahte erişim noktasıyla denendi, donanımda henüz denenmedi):
     - Bağlanmadan önce uyarı ve onay isteniyor. Diske kaydedilmiyor, yani yeniden başlatınca kendiliğinden bağlanılmıyor. Program çalıştığı sürece aynı adlı şifresiz ağa yeniden bağlanabilir.
     - Kayıtlı şifreli bir ağın adını kullanan şifresiz ağa bağlanılmıyor, elle seçilse bile; gerçek ağın kaydı ve listedeki satırı da etkilenmiyor.
+  - Tarama (0.4.1): bağlıyken kanal başına 120 yerine 230 ms dinleniyor, çünkü tek beacon kolayca kaçıyordu. Kanal başına sağlam ve bozuk çerçeve sayısı ile en güçlü sinyal günlüğe yazılıyor. "802.11n zorunlu" işareti (0xff) artık desteklenmeyen hız sayılmıyor.
+    - Açık: 2,4 GHz'e ayarlı bir Android erişim noktası bu adaptörle hiç duyulmadı (31.12.2026), nedeni henüz bilinmiyor.
   - Bilinen kalan riskler: güncellemenin güvenliği GitHub hesabına bağlı (HTTPS ve SHA-256 var, ayrı bir imza yok). Kullanıcı hesabında çalışan kötü bir program `sudo` parolasını her programda olduğu gibi burada da kandırarak alabilir. Sürücü, bağlanacağı ağı seçebilmek için kayıtlı ağların anahtarlarının hepsini alıyor.
 - **Aşama 7: geçti (31.12.2026).** Mac yeniden başlayınca kendiliğinden bağlanıyor. `ar9271 install` ve `ar9271 uninstall`.
   - Komutlar: `scan`, `connect`, `disconnect`, `status`, `forget`. Hizmetle yalnızca yöneticilerin açabildiği bir soket üzerinden konuşuyorlar. Birden çok ağ kaydedilebiliyor. Bağlıyken tarama bağlantıyı koparmadan yapılıyor (donanımda henüz denenmedi).
