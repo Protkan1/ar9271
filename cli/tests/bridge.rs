@@ -252,6 +252,20 @@ fn macos_uses_the_bridge() {
         wait_for("loss", || !default_route().ends_with("feth9271"));
         wait_for("route again", || default_route().ends_with("feth9271"));
 
+        // As it does during startup.
+        for name in ["feth9271", "feth9272"] {
+            output("/usr/bin/sudo", &["/sbin/ifconfig", name, "down"]);
+        }
+        output(
+            "/usr/bin/sudo",
+            &["/usr/sbin/ipconfig", "set", "feth9271", "NONE"],
+        );
+        wait_for("second loss", || !default_route().ends_with("feth9271"));
+        println!("{}", output("/sbin/ifconfig", &["feth9271"]));
+        wait_for("route once more", || default_route().ends_with("feth9271"));
+        let ping = output("/sbin/ping", &["-c", "5", "-i", "0.2", "10.92.71.1"]);
+        assert!(ping.contains(" 0.0% packet loss"), "{ping}");
+
         stop.store(true, Ordering::Relaxed);
         network.join().unwrap();
         let gone = output("/sbin/ifconfig", &["feth9271"]);

@@ -113,6 +113,10 @@ pub fn relay(
             let len = match from_tap.read(&mut buffer) {
                 Ok(len) => len,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.raw_os_error() == Some(libc::ENETDOWN) => {
+                    thread::sleep(ADDRESS_POLL);
+                    continue;
+                }
                 Err(_) => return,
             };
             for frame in packets(&buffer[..len]) {
@@ -144,9 +148,13 @@ pub fn relay(
                 continue;
             }
         }
-        // A full queue drops the frame, as on any network.
+        // A full queue drops the frame, as on any network, and so does an
+        // interface that is off for a moment.
         if let Err(e) = tap.device.write(&data)
-            && !matches!(e.raw_os_error(), Some(libc::ENOBUFS | libc::EAGAIN))
+            && !matches!(
+                e.raw_os_error(),
+                Some(libc::ENOBUFS | libc::EAGAIN | libc::ENETDOWN)
+            )
         {
             break Err(e);
         }
@@ -390,6 +398,11 @@ fn configure(cancelled: &AtomicBool) -> io::Result<()> {
     let cancelled = || cancelled.load(Ordering::Relaxed);
     let mut announced = false;
     while !cancelled() {
+        // While it starts, macOS switches interfaces off again that came
+        // early.
+        for name in [HOST, DRIVER] {
+            system(IFCONFIG, &[name, "up"])?;
+        }
         system(IPCONFIG, &["set", HOST, "DHCP"])?;
         let Some((service, address)) = wait_for_address(&cancelled)? else {
             return Ok(());
@@ -407,8 +420,10 @@ fn configure(cancelled: &AtomicBool) -> io::Result<()> {
             misses = if is_primary()? { 0 } else { misses + 1 };
         }
         if !cancelled() {
-            let service = service_is(&service)?;
-            println!("macOS bu ağı bıraktı (servis duruyor: {service}), yeniden ayarlanıyor.");
+            println!(
+                "macOS bu ağı bıraktı ({}), yeniden ayarlanıyor.",
+                state(&service)?
+            );
         }
         drop(preference);
     }
@@ -438,8 +453,12 @@ fn is_primary() -> io::Result<bool> {
     Ok(shown.lines().any(|l| l.trim() == ours))
 }
 
-fn service_is(id: &str) -> io::Result<bool> {
-    Ok(service()?.is_some_and(|(found, _)| found == id))
+/// For the log: what is left of the network's setting.
+fn state(id: &str) -> io::Result<String> {
+    let known = service()?.is_some_and(|(found, _)| found == id);
+    let interface = system(IFCONFIG, &[HOST])?;
+    let flags = interface.lines().next().unwrap_or_default().trim();
+    Ok(format!("servis duruyor: {known}, {flags}"))
 }
 
 /// Makes macOS prefer a network service. The entry is temporary: it goes

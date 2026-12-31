@@ -16,7 +16,7 @@
   - Sonraya kalan: 40 MHz, gönderirken toplu gönderim.
 - **Aşama 7: yazıldı, gerçek macOS'ta adaptörsüz denendi (31.12.2026).** `ar9271 install` ve `ar9271 uninstall`.
   - Komutlar: `scan`, `connect`, `disconnect`, `status`, `forget`. Hizmetle yalnızca yöneticilerin açabildiği bir soket üzerinden konuşuyorlar. Birden çok ağ kaydedilebiliyor. Bağlıyken tarama bağlantıyı koparmadan yapılıyor (donanımda henüz denenmedi).
-  - **Açık sorun:** Mac yeniden başlayınca hizmet bağlanıp adres alıyor, ama Safari internet görmüyor. Neden aranıyor. Program artık macOS'un bu ağı kullanıp kullanmadığını izliyor, bırakırsa yeniden ayarlıyor.
+  - macOS açılış sırasında `ipconfig set` ile kurulan servisi siliyor ve arabirimi kapatıyor (`flags=8802`). Program bunu izliyor, 10-15 saniyede yeniden açıp ayarlıyor. Aynı durum testte oluşturuldu ve düzeldi, yeniden başlatmayla henüz denenmedi.
   - launchd `daemon`u root olarak başlatıyor; sürücü `nobody` kullanıcısıyla çalışıyor. Adaptör ya da ağ yoksa bekliyor, 4 başarısız denemeden sonra Mac'e kendi kartını geri veriyor.
   - Wi-Fi anahtarı yalnızca root'un okuyabildiği bir dosyada. System Anahtar Zinciri denendi: `security` programına güvenmesi gerektiği için her kullanıcı okuyabiliyordu.
 - Aşama 4 yığını Linux'un ağ yığınına karşı sanal ağ kartıyla denendi: DHCP, ping, DNS, HTTP; %0, %1 ve %5 paket kaybıyla.
