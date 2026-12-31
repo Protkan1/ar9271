@@ -424,6 +424,13 @@ impl Service {
     fn session(&self, networks: &[Secret], once: bool) -> io::Result<()> {
         let args: &[&str] = if once { &["drive", "once"] } else { &["drive"] };
         let (mut stream, _driver) = start(args)?;
+        {
+            // Asked for before there was a driver to cut.
+            let state = self.lock();
+            if !once && (state.candidate.is_some() || state.disconnected || state.held) {
+                return Ok(());
+            }
+        }
         for network in networks {
             write_record(&mut stream, Kind::Network, &network.to_bytes())?;
         }
@@ -556,13 +563,14 @@ impl Service {
         self.change(|s| {
             s.verdict = None;
             s.candidate = Some(network);
+            // The current driver, if any. The next one tries the new network,
+            // and cannot have started yet.
+            let driver = DRIVER.load(Ordering::SeqCst);
+            if s.running && driver >= 0 {
+                // SAFETY: as in `cut`.
+                unsafe { libc::shutdown(driver, libc::SHUT_RDWR) };
+            }
         });
-        // The current one, if any. The next one tries the new network.
-        let driver = DRIVER.load(Ordering::SeqCst);
-        if driver >= 0 {
-            // SAFETY: as in `cut`.
-            unsafe { libc::shutdown(driver, libc::SHUT_RDWR) };
-        }
         let answered = self.wait(CUT_TIMEOUT + JOIN_TIMEOUT, |s| s.verdict.is_some());
         let mut state = self.lock();
         match state.verdict.take().filter(|_| answered) {

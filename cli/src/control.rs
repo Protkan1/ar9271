@@ -92,7 +92,7 @@ fn ask(kind: Kind, data: &[u8], mut each: impl FnMut(Record)) -> Result<String, 
     if !installed() {
         return Err("arka plan hizmeti kurulu değil. Kurmak için: ar9271 install".into());
     }
-    let talk = || -> io::Result<Result<String, String>> {
+    let mut talk = || -> io::Result<Result<String, String>> {
         let mut stream = UnixStream::connect(SOCKET)?;
         stream.set_read_timeout(Some(TIMEOUT))?;
         write_record(&mut stream, kind, data)?;
