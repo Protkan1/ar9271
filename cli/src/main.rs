@@ -228,9 +228,9 @@ fn info() -> Result<bool, Error> {
 
 /// Long enough for two beacons at the usual 102 ms interval.
 const DWELL: Duration = Duration::from_millis(300);
-/// For one beacon, while a connection waits.
+/// While a connection waits. Two beacons as well, since one is easily lost.
 #[cfg(target_os = "macos")]
-const SHORT_DWELL: Duration = Duration::from_millis(120);
+const SHORT_DWELL: Duration = Duration::from_millis(230);
 
 /// A network and how well it is heard.
 #[derive(Clone)]
@@ -261,6 +261,7 @@ fn listen(
 ) -> Result<Vec<Heard>, Error> {
     let mut networks: BTreeMap<[u8; 6], Heard> = BTreeMap::new();
     let mut stream = Stream::default();
+    let mut counts = String::new();
     for channel in 1..=13 {
         chip.tune(eeprom, Channel::new(channel).unwrap())?;
         let (mut good, mut damaged) = (0, 0);
@@ -295,6 +296,7 @@ fn listen(
             }
         }
         if !show {
+            counts += &format!(" {channel}:{good}/{damaged}");
             continue;
         }
         let floor = match chip.noise_floor()? {
@@ -305,6 +307,21 @@ fn listen(
     }
     let mut list: Vec<_> = networks.into_values().collect();
     list.sort_by_key(|n| -n.signal_dbm);
+    if !show {
+        println!("Tarama, kanal:sağlam/bozuk çerçeve{counts}");
+        for n in &list {
+            if let Err(e) = ar9271_core::station::check(&n.beacon) {
+                println!(
+                    "  {} ({} dBm, kanal {}) kullanılamıyor: {}, hızlar {:02x?}",
+                    n.beacon.name(),
+                    n.signal_dbm,
+                    n.channel,
+                    connect::explain(&e),
+                    n.beacon.rates
+                );
+            }
+        }
+    }
     Ok(list)
 }
 

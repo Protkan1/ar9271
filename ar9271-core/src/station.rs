@@ -98,6 +98,8 @@ const ETHERNET_HEADER: usize = 14;
 /// 1 to 11 Mbps, then 6 to 54 Mbps, in units of 500 kbps.
 const RATES: [u8; 12] = [2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108];
 const BASIC: u8 = 0x80;
+/// Stands among the rates, but says that stations need 802.11n.
+const NEEDS_802_11N: u8 = 0xff;
 const MIN_RATES: usize = 4;
 
 #[derive(Debug)]
@@ -260,10 +262,8 @@ pub struct Station<T> {
 
 /// Rates both sides have, or `None` if the network requires others.
 fn common_rates(network: &[u8]) -> Option<Vec<u8>> {
-    if network
-        .iter()
-        .any(|r| r & BASIC != 0 && !RATES.contains(&(r & !BASIC)))
-    {
+    let known = |r: &u8| *r == NEEDS_802_11N || RATES.contains(&(r & !BASIC));
+    if network.iter().any(|r| r & BASIC != 0 && !known(r)) {
         return None;
     }
     let common: Vec<u8> = RATES
@@ -1915,6 +1915,11 @@ mod tests {
     #[test]
     fn network_checks() {
         assert!(check(&open_network()).is_ok());
+        let mut n = open_network();
+        n.rates = vec![0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108, NEEDS_802_11N];
+        assert!(check(&n).is_ok());
+        n.rates.push(0xfe); // 802.11ac
+        assert!(matches!(check(&n), Err(StationError::Rates)));
         // WEP, or the first WPA.
         let mut n = open_network();
         n.security = crate::rx::Security::Wep;
