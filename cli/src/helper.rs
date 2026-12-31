@@ -115,7 +115,7 @@ fn parse_mac(text: &str) -> Option<String> {
     let bytes: Vec<u8> = text
         .split(':')
         .map(|part| {
-            (part.len() == 2)
+            (part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit()))
                 .then(|| u8::from_str_radix(part, 16).ok())
                 .flatten()
         })
