@@ -3,13 +3,14 @@ resolver = "3"
 members = ["ar9271-core", "cli"]
 
 [workspace.package]
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 publish = false
 
 [workspace.dependencies]
 ar9271-core = { path = "ar9271-core" }
 log = "0.4"
+zeroize = { version = "1.9", features = ["derive"] }
 nusb = "0.2.11"
 
 [profile.release]

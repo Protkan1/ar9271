@@ -6,8 +6,9 @@ publish.workspace = true
 
 [dependencies]
 log.workspace = true
+zeroize.workspace = true
 nusb.workspace = true
-aes = "0.8"
+aes = { version = "0.8", features = ["zeroize"] }
 aes-kw = "0.2"
 ccm = "0.5"
 getrandom = "0.3"

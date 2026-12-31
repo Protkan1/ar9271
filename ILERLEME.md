@@ -18,6 +18,7 @@
   - Menü çubuğu simgesi (`icon.rs`): oturum açan kullanıcıyla çalışıyor, komutlarla aynı soketi kullanıyor. `tools/icon.sh` her derlemede menünün ekran görüntüsünü günlüğe yazıyor.
   - Gecikme ölçüldü (31.12.2026): boşta modem 2-8 ms, 50 Mbps yüklerken de 3-8 ms, 72 Mbps indirirken 740 ms'ye kadar. İndirmede sıra modemde birikiyor, sürücünün USB tamponu yalnızca 0,13 MB.
   - Açık: Mac uykudan uyanınca sorun çıktığı bildirildi (31.12.2026), ayrıntısı henüz bilinmiyor. Uyku ve uyanma henüz ele alınmadı.
+  - Kapı öncesi temizlik (31.12.2026): anahtarlar, parolalar ve anahtar taşıyan tamponlar kullanıldıktan sonra bellekten siliniyor (`zeroize`); rpassword, AppKit, HMAC ve AES-KW'nin kendi iç kopyaları kapsam dışı. smoltcp 0.14 ile `heapless` uyarıları bitti, `cargo audit` her derlemede çalışıyor ve sürüm yayınlamayı durdurabiliyor. GitHub Actions commit numarasına sabitlendi.
 - **Aşama 7: geçti (31.12.2026).** Mac yeniden başlayınca kendiliğinden bağlanıyor. `ar9271 install` ve `ar9271 uninstall`.
   - Komutlar: `scan`, `connect`, `disconnect`, `status`, `forget`. Hizmetle yalnızca yöneticilerin açabildiği bir soket üzerinden konuşuyorlar. Birden çok ağ kaydedilebiliyor. Bağlıyken tarama bağlantıyı koparmadan yapılıyor (donanımda henüz denenmedi).
   - macOS açılış sırasında `ipconfig set` ile kurulan servisi siliyor ve arabirimi kapatıyor (`flags=8802`). Program bunu izliyor, 10-15 saniyede yeniden açıp ayarlıyor. Yeniden başlatmayla doğrulandı.

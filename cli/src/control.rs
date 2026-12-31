@@ -8,9 +8,11 @@ use std::os::unix::net::UnixStream;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use ar9271_core::ccmp::Key;
 use ar9271_core::rx::readable;
 use ar9271_core::station;
 use ar9271_core::usb::Error;
+use zeroize::Zeroizing;
 
 use crate::Heard;
 use crate::bridge::{Kind, Record, read_record, write_record};
@@ -26,7 +28,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// Key and name of a network.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret {
-    pub key: [u8; KEY_LEN],
+    pub key: Key<KEY_LEN>,
     pub ssid: Vec<u8>,
 }
 
@@ -34,13 +36,13 @@ impl Secret {
     pub fn parse(data: &[u8]) -> Option<Self> {
         let (key, ssid) = data.split_first_chunk::<KEY_LEN>()?;
         (1..=MAX_SSID).contains(&ssid.len()).then(|| Secret {
-            key: *key,
+            key: (*key).into(),
             ssid: ssid.to_vec(),
         })
     }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
-        [&self.key[..], &self.ssid].concat()
+    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+        [&self.key[..], &self.ssid].concat().into()
     }
 }
 
@@ -284,7 +286,7 @@ mod tests {
             let data = vec![7; len];
             let secret = Secret::parse(&data);
             assert_eq!(secret.is_some(), (33..=64).contains(&len));
-            assert!(secret.is_none_or(|s| s.to_bytes() == data));
+            assert!(secret.is_none_or(|s| *s.to_bytes() == data));
         }
     }
 

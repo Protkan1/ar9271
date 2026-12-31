@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use ar9271_core::rx::readable;
 use ar9271_core::station::Offer;
 use ar9271_core::usb::Error;
+use zeroize::Zeroizing;
 
 use crate::bridge::{Kind, as_root, read_record, write_record};
 use crate::connect::{finish, join, pick};
@@ -97,13 +98,13 @@ pub fn install() -> Result<bool, Error> {
     let update = installed();
     let secret = if update {
         println!("Zaten kurulu, bu sürüme güncelleniyor. Kayıtlı ağlar kalıyor.");
-        Vec::new()
+        Zeroizing::default()
     } else {
         let Some((network, key)) = pick()? else {
             return Ok(false);
         };
         println!("\nParola deneniyor.");
-        let Ok((station, _)) = join(&network, key, Offer::FULL, false)? else {
+        let Ok((station, _)) = join(&network, key.clone(), Offer::FULL, false)? else {
             return Ok(false);
         };
         finish(station.leave());
@@ -214,6 +215,7 @@ pub fn install_root() -> ExitCode {
         if installed() {
             stop_service();
         } else {
+            let secret = Zeroizing::new(secret);
             let secret = Secret::parse(&secret).ok_or(io::ErrorKind::InvalidData)?;
             save(&[secret])?;
         }
@@ -366,11 +368,12 @@ fn icon_plist() -> String {
 
 /// Each network after its length.
 fn save(networks: &[Secret]) -> io::Result<()> {
-    let mut data = Vec::new();
+    // Large enough from the start, since growing would leave copies behind.
+    let mut data = Zeroizing::new(Vec::with_capacity(networks.len() * 65));
     for network in networks {
         let bytes = network.to_bytes();
         data.push(bytes.len() as u8);
-        data.extend(bytes);
+        data.extend(&*bytes);
     }
     write(NETWORKS, 0o600, &data)?;
     let _ = fs::remove_file(OLD_KEY);
@@ -380,12 +383,12 @@ fn save(networks: &[Secret]) -> io::Result<()> {
 fn load() -> io::Result<Vec<Secret>> {
     let data = match fs::read(NETWORKS) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let old = Secret::parse(&fs::read(OLD_KEY)?);
+            let old = Secret::parse(&Zeroizing::new(fs::read(OLD_KEY)?));
             return old
                 .map(|s| vec![s])
                 .ok_or(io::ErrorKind::InvalidData.into());
         }
-        data => data?,
+        data => Zeroizing::new(data?),
     };
     parse_networks(&data).ok_or(io::ErrorKind::InvalidData.into())
 }
@@ -615,7 +618,7 @@ impl Service {
                     .ok_or("bu ağ kayıtlı değil".into())
                     .and_then(|n| self.join(n))
             }
-            Kind::Network => Secret::parse(&data)
+            Kind::Network => Secret::parse(&Zeroizing::new(data))
                 .ok_or("geçersiz ağ".into())
                 .and_then(|n| self.join(n)),
             Kind::Forget => {

@@ -5,7 +5,7 @@ use std::fmt;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use crate::ccmp::{self, CcmpError, RxKey, TxKey};
+use crate::ccmp::{self, CcmpError, Key, RxKey, TxKey};
 use crate::chip::{Chip, Transport};
 use crate::eeprom::{Eeprom, Mac};
 use crate::radio::Channel;
@@ -293,7 +293,7 @@ impl<T: Transport> Station<T> {
         chip: Chip<T>,
         own: Mac,
         network: Beacon,
-        master_key: [u8; 32],
+        master_key: Key<32>,
         offer: Offer,
     ) -> Result<Self, (StationError, Chip<T>)> {
         if let Err(e) = check(&network) {
@@ -1008,7 +1008,7 @@ impl<T: Transport> Station<T> {
         self.answers += 1;
 
         if let Some(key) = pairwise {
-            self.tx_key = Some(TxKey::new(key, 0));
+            self.tx_key = Some(TxKey::new(key.clone(), 0));
             self.lost_before += self.rx_key.as_ref().map_or(0, RxKey::lost);
             self.rx_key = Some(RxKey::new(key, 0));
         }
@@ -1179,7 +1179,7 @@ mod tests {
                 lose_fourth: false,
                 keys: None,
                 temporal: [0; 16],
-                group: TxKey::new([9; 16], 1),
+                group: TxKey::new([9; 16].into(), 1),
                 got: Vec::new(),
                 last_beacon: Instant::now(),
                 beacons: true,
@@ -1317,7 +1317,10 @@ mod tests {
             } else {
                 self.auth.confirm(message, self.keys.is_none());
                 if self.keys.is_none() {
-                    self.keys = Some((TxKey::new(self.temporal, 0), RxKey::new(self.temporal, 0)));
+                    self.keys = Some((
+                        TxKey::new(self.temporal.into(), 0),
+                        RxKey::new(self.temporal.into(), 0),
+                    ));
                 }
             }
         }
@@ -1397,7 +1400,7 @@ mod tests {
     }
 
     fn join_with(ap: FakeAp, offer: Offer) -> Result<Station<FakeAp>, StationError> {
-        Station::join(Chip::for_tests(ap), STA, network(), MASTER, offer).map_err(|(e, _)| e)
+        Station::join(Chip::for_tests(ap), STA, network(), MASTER.into(), offer).map_err(|(e, _)| e)
     }
 
     #[test]
@@ -1529,7 +1532,7 @@ mod tests {
         ap(&mut fake);
         let mut chip = Chip::for_tests(fake);
         chip.channel = Channel::new(6).unwrap().widen(Second::Above).unwrap();
-        let joined = Station::join(chip, STA, wide_network(), MASTER, Offer::FULL);
+        let joined = Station::join(chip, STA, wide_network(), MASTER.into(), Offer::FULL);
         joined.map_err(|(e, _)| e).unwrap()
     }
 
@@ -1684,7 +1687,7 @@ mod tests {
         let update = station.chip.transport.auth.group(2, [8; 16]);
         station.chip.transport.eapol(&update);
         assert_eq!(station.receive(soon()).unwrap(), None);
-        station.chip.transport.group = TxKey::new([8; 16], 2);
+        station.chip.transport.group = TxKey::new([8; 16].into(), 2);
         station.chip.transport.deliver(true, b"again");
         assert!(station.receive(soon()).unwrap().is_some());
         let c = station.counters();

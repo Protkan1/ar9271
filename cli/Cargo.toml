@@ -8,8 +8,9 @@ publish.workspace = true
 ar9271-core.workspace = true
 env_logger = { version = "0.11", default-features = false }
 log.workspace = true
+zeroize.workspace = true
 rpassword = "7"
-smoltcp = { version = "0.12", default-features = false, features = [
+smoltcp = { version = "0.14", default-features = false, features = [
     "std",
     "medium-ethernet",
     "proto-ipv4",
@@ -58,4 +59,10 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSString",
     "NSTimer",
     "objc2-core-foundation",
+] }
+
+# The simulated router answers pings.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+smoltcp = { version = "0.14", default-features = false, features = [
+    "auto-icmp-echo-reply",
 ] }
