@@ -377,6 +377,13 @@ fn the_service_comes_and_goes() {
         output("/bin/ls", &["-le", "/Library/PrivilegedHelperTools"])
     );
 
+    // The icon, for the user who installed it.
+    wait_for("icon", || {
+        let list = processes();
+        let mut ours = list.lines().filter(|l| l.ends_with("ar9271 icon"));
+        ours.any(|l| !l.starts_with("root"))
+    });
+
     // The commands, through the link.
     let run = |command: &str| {
         let answer = output("/usr/local/bin/ar9271", &[command]);
@@ -451,6 +458,7 @@ fn the_service_comes_and_goes() {
     let (mut child, _stream) = bridge::as_root(program, &["uninstall-root"]).unwrap();
     assert!(child.wait().unwrap().success());
     assert!(!processes().contains("Tools/ar9271"));
+    assert!(!Path::new("/Library/LaunchAgents/io.github.ar9271.icon.plist").exists());
     assert!(!Path::new("/Library/PrivilegedHelperTools/ar9271").exists());
     assert!(!Path::new("/Library/LaunchDaemons/io.github.ar9271.plist").exists());
     assert!(!Path::new(previous).exists());

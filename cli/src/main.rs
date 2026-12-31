@@ -7,6 +7,8 @@ mod control;
 #[cfg(target_os = "macos")]
 mod helper;
 #[cfg(target_os = "macos")]
+mod icon;
+#[cfg(target_os = "macos")]
 mod menu;
 mod net;
 #[cfg(target_os = "macos")]
@@ -63,6 +65,7 @@ fn main() -> ExitCode {
         ["survey"] => return online::survey(),
         ["install-root"] => return service::install_root(),
         ["uninstall-root"] => return service::uninstall_root(),
+        ["icon"] => return icon::run(),
         ["rollback-root"] => return service::rollback_root(),
         _ => {}
     }

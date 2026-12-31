@@ -15,6 +15,8 @@
   - Başka bir erişim noktasında (tekil çerçeveleri de hızlı yollayan) eski haliyle 9,1-13,0 Mbps, %0 ping kaybı.
 - **Aşama 6: sürüyor.** 40 MHz (iki yanındaki kanal da kullanılıyorsa), 802.11n ile gönderme, gönderirken paket demetleri. Bir Linux kaydıyla karşılaştırıldı: 40 MHz radyo, frekans ve güç registerları aynı; 20 MHz yazmaları değişmedi. Donanımda (31.12.2026): 73-74 Mbps indirme, 50-51 Mbps yükleme, 10 dakika kesintisiz; önce 31 / 18 idi. 40 MHz ile bağlantı bir dakikadan önce koparsa 20 MHz'e dönülüyor.
   - `ar9271` tek başına menüyü açıyor (`menu.rs`). Güncelleme (`update.rs`): menü açılınca GitHub sürümlerine bakılıyor, indirme ve kurma yalnızca istenince. `rollback` önceki sürüme internetsiz dönüyor. Sürüm yayınlamak: `Cargo.toml`'daki numarayı artırıp ana dala göndermek.
+  - Menü çubuğu simgesi (`icon.rs`): oturum açan kullanıcıyla çalışıyor, komutlarla aynı soketi kullanıyor. `tools/icon.sh` her derlemede menünün ekran görüntüsünü günlüğe yazıyor.
+  - Gecikme ölçüldü (31.12.2026): boşta modem 2-8 ms, 50 Mbps yüklerken de 3-8 ms, 72 Mbps indirirken 740 ms'ye kadar. İndirmede sıra modemde birikiyor, sürücünün USB tamponu yalnızca 0,13 MB.
 - **Aşama 7: geçti (31.12.2026).** Mac yeniden başlayınca kendiliğinden bağlanıyor. `ar9271 install` ve `ar9271 uninstall`.
   - Komutlar: `scan`, `connect`, `disconnect`, `status`, `forget`. Hizmetle yalnızca yöneticilerin açabildiği bir soket üzerinden konuşuyorlar. Birden çok ağ kaydedilebiliyor. Bağlıyken tarama bağlantıyı koparmadan yapılıyor (donanımda henüz denenmedi).
   - macOS açılış sırasında `ipconfig set` ile kurulan servisi siliyor ve arabirimi kapatıyor (`flags=8802`). Program bunu izliyor, 10-15 saniyede yeniden açıp ayarlıyor. Yeniden başlatmayla doğrulandı.

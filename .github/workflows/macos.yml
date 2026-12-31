@@ -18,6 +18,9 @@ jobs:
       - run: cargo +stable build --release --locked --target x86_64-apple-darwin
       # The menu, in a terminal like a user's.
       - run: python3 tools/menu.py target/x86_64-apple-darwin/release/ar9271
+      - run: bash tools/icon.sh
+        continue-on-error: true
+        timeout-minutes: 4
       # tar keeps the executable bit, which artifact zips drop.
       - run: tar -czf ar9271-macos-x86_64.tar.gz -C target/x86_64-apple-darwin/release ar9271
       - run: shasum -a 256 ar9271-macos-x86_64.tar.gz > ar9271-macos-x86_64.tar.gz.sha256
