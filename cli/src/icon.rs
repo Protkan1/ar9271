@@ -28,14 +28,16 @@ use objc2_foundation::{
 use zeroize::Zeroizing;
 
 use crate::control::{self, Nearby, Secret};
+use crate::service::PROGRAM;
 
 const POLL: Duration = Duration::from_secs(3);
 /// How soon results show.
 const REFRESH_SECONDS: f64 = 0.5;
 const ON: &str = "antenna.radiowaves.left.and.right";
 const OFF: &str = "antenna.radiowaves.left.and.right.slash";
-/// Opens the main menu there.
-const TERMINAL: [&str; 3] = ["-a", "Terminal", "/usr/local/bin/ar9271"];
+/// Opens the main menu there. Not through the link, which others than root
+/// may be able to replace.
+const TERMINAL: [&str; 3] = ["-a", "Terminal", PROGRAM];
 
 /// A build for screenshots: the menu opens by itself, with made-up networks.
 const DEMO: bool = option_env!("AR9271_DEMO").is_some();
