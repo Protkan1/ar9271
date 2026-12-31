@@ -442,8 +442,9 @@ fn the_service_comes_and_goes() {
     for (now, before) in [(program, &*other), (&*other, program)] {
         as_root(Path::new(installed), "rollback-root");
         assert!(same(installed, now) && same(previous, before));
-        wait_for("driver after going back", || {
-            processes().contains("ar9271 drive")
+        // No network is left to start the driver for.
+        wait_for("service after going back", || {
+            run("status").contains("kayıtlı ağ yok")
         });
     }
 
