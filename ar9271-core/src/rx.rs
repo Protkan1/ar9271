@@ -20,6 +20,7 @@
 
 use crate::eeprom::Mac;
 use crate::htc::{self, Message};
+use crate::radio::Second;
 
 const STREAM_TAG: u16 = 0x4e00;
 const STREAM_HEADER: usize = 4;
@@ -80,6 +81,8 @@ pub struct Received {
     pub signal_dbm: i32,
     /// Hardware rate code.
     pub rate: u8,
+    /// It came over 40 MHz.
+    pub wide: bool,
     /// 802.11 frame without checksum.
     pub frame: Vec<u8>,
 }
@@ -87,6 +90,7 @@ pub struct Received {
 /// Checksum, demodulation and FIFO errors. The other bits report decryption,
 /// which the hardware is told not to do.
 const DAMAGED: u8 = 0x07;
+const WIDE: u8 = 0x08;
 
 impl Received {
     pub fn damaged(&self) -> bool {
@@ -104,6 +108,7 @@ impl Received {
             status: status[10],
             signal_dbm: i32::from(status[12] as i8) + NOISE_FLOOR,
             rate: status[20],
+            wide: status[26] & WIDE != 0,
             frame: frame.to_vec(),
         })
     }
@@ -149,6 +154,42 @@ pub struct Beacon {
     pub capabilities: u16,
     /// 802.11b stations are around, so faster frames need protection.
     pub protection: bool,
+    pub high_throughput: Option<HighThroughput>,
+}
+
+/// What a network says about its 802.11n.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HighThroughput {
+    pub capabilities: u16,
+    /// Single-stream rates, one bit each from MCS 0.
+    pub rates: u8,
+    /// The other half of its 40 MHz, while it uses them.
+    pub second: Option<Second>,
+}
+
+impl HighThroughput {
+    pub const WIDE: u16 = 0x0002;
+    pub const SHORT_GUARD_20: u16 = 0x0020;
+    pub const SHORT_GUARD_40: u16 = 0x0040;
+
+    fn parse(capabilities: &[u8], operation: &[u8]) -> Option<Self> {
+        const ANY_WIDTH: u8 = 0x04;
+        let [c0, c1, _, rates, ..] = *capabilities else {
+            return None;
+        };
+        let capabilities = u16::from_le_bytes([c0, c1]);
+        let wide = capabilities & Self::WIDE != 0;
+        let second = match operation.get(1).filter(|o| wide && *o & ANY_WIDTH != 0) {
+            Some(o) if o & 0x03 == 1 => Some(Second::Above),
+            Some(o) if o & 0x03 == 3 => Some(Second::Below),
+            _ => None,
+        };
+        Some(HighThroughput {
+            capabilities,
+            rates,
+            second,
+        })
+    }
 }
 
 impl Beacon {
@@ -171,13 +212,20 @@ impl Beacon {
             rates: Vec::new(),
             capabilities: u16::from_le_bytes([frame[34], frame[35]]),
             protection: false,
+            high_throughput: None,
         };
+        let (mut capabilities, mut operation) = (&[][..], &[][..]);
         let mut rest = &frame[FIXED..];
         while let [id, len, tail @ ..] = rest {
             let Some((body, next)) = tail.split_at_checked(usize::from(*len)) else {
                 break;
             };
             rest = next;
+            match id {
+                45 => capabilities = body,
+                61 => operation = body,
+                _ => {}
+            }
             match (id, body) {
                 (0, ssid) if ssid.iter().any(|b| *b != 0) => beacon.ssid = ssid.to_vec(),
                 (3, [channel]) => beacon.channel = Some(*channel),
@@ -189,6 +237,7 @@ impl Beacon {
                 _ => {}
             }
         }
+        beacon.high_throughput = HighThroughput::parse(capabilities, operation);
         if let Some(rsn) = &beacon.rsn {
             beacon.security = rsn_security(rsn);
         }
@@ -197,6 +246,11 @@ impl Beacon {
 
     pub fn name(&self) -> String {
         readable(&self.ssid)
+    }
+
+    /// The other half of the network's channel, if it has 40 MHz.
+    pub fn second(&self) -> Option<Second> {
+        self.high_throughput?.second
     }
 }
 
@@ -315,6 +369,26 @@ mod tests {
 
         let b = Beacon::parse(&beacon(b"\x00\x03\0\0\0", false)).unwrap();
         assert_eq!((b.ssid.len(), b.security), (0, Security::Open));
+    }
+
+    #[test]
+    fn widths() {
+        let parse = |capabilities: u8, operation: u8| {
+            let mut elements = vec![45, 26, capabilities, 0x19, 0x17, 0xff];
+            elements.extend([0; 22]);
+            elements.extend([61, 22, 11, operation]);
+            elements.extend([0; 20]);
+            Beacon::parse(&beacon(&elements, false)).unwrap()
+        };
+        let b = parse(0xef, 0x07);
+        assert_eq!((b.second(), b.channel), (Some(Second::Below), Some(11)));
+        let ht = b.high_throughput.unwrap();
+        assert_eq!((ht.capabilities, ht.rates), (0x19ef, 0xff));
+        assert_eq!(parse(0xef, 0x05).second(), Some(Second::Above));
+        // Only 20 MHz for now, or ever.
+        assert_eq!(parse(0xef, 0x03).second(), None);
+        assert_eq!(parse(0xed, 0x07).second(), None);
+        assert_eq!(parse(0xef, 0x04).second(), None);
     }
 
     #[test]

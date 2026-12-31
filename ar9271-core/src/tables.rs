@@ -327,6 +327,20 @@ pub const MODES_2G20: [(u32, u32); 303] = [
 ];
 
 /// Values for every channel.
+/// The registers that differ for 40 MHz, from Linux's `ar9002_initvals.h`.
+pub const MODES_2G40: [(u32, u32); 10] = [
+    (0x1030, 0x000002c0),
+    (0x1070, 0x00000318),
+    (0x10b0, 0x00007c70),
+    (0x8014, 0x10801600),
+    (0x801c, 0x12e00057),
+    (0x8318, 0x00006880),
+    (0x9804, 0x000003c4),
+    (0x9914, 0x00001130),
+    (0x9918, 0x00000016),
+    (0xa230, 0x00000210),
+];
+
 pub const COMMON: [(u32, u32); 325] = [
     (0x000c, 0x00000000),
     (0x0030, 0x00020045),

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use ar9271_core::chip::{self, Chip};
 use ar9271_core::eeprom::Eeprom;
 use ar9271_core::firmware;
-use ar9271_core::radio;
+use ar9271_core::radio::Channel;
 use ar9271_core::rx::{Beacon, Received, Stream};
 use ar9271_core::usb::{Adapter, Error};
 
@@ -221,7 +221,7 @@ fn start(channel: u8) -> Result<(Chip<Adapter>, Eeprom), Error> {
     chip.identify()?;
     chip.power_on()?;
     let eeprom = chip.read_eeprom()?;
-    chip.start_radio(&eeprom, radio::frequency(channel).unwrap())?;
+    chip.start_radio(&eeprom, Channel::new(channel).unwrap())?;
     Ok((chip, eeprom))
 }
 
@@ -235,7 +235,7 @@ fn listen(
     let mut networks: BTreeMap<[u8; 6], Heard> = BTreeMap::new();
     let mut stream = Stream::default();
     for channel in 1..=13 {
-        chip.tune(eeprom, radio::frequency(channel).unwrap())?;
+        chip.tune(eeprom, Channel::new(channel).unwrap())?;
         let (mut good, mut damaged) = (0, 0);
         let deadline = Instant::now() + dwell;
         while let Some(data) = chip.receive_data(deadline)? {
