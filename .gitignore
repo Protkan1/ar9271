@@ -1,3 +1,6 @@
 /target
 /refs
 /dist
+*.pcap
+*.tar.gz
+*.log
