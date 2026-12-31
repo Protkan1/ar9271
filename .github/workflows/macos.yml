@@ -16,6 +16,11 @@ jobs:
       - run: script -q /dev/null cargo +stable test --locked --test bridge -- --ignored --nocapture --test-threads=1
         timeout-minutes: 8
         continue-on-error: true
+      - run: |
+          sudo -V | head -1; sw_vers
+          echo 'Defaults use_pty' | sudo tee /etc/sudoers.d/zz
+          cargo +stable test --locked --test bridge -- --ignored --nocapture ctrl_c
+        continue-on-error: true
       - run: cargo +stable build --release --locked --target x86_64-apple-darwin
       # tar keeps the executable bit, which artifact zips drop.
       - run: tar -czf ar9271-macos-x86_64.tar.gz -C target/x86_64-apple-darwin/release ar9271

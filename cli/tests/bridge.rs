@@ -270,3 +270,46 @@ fn a_killed_driver_leaves_nothing_behind() {
         output("/sbin/ifconfig", &["feth9271"]).contains("does not exist")
     });
 }
+
+#[test]
+#[ignore = "changes the network of the machine"]
+fn ctrl_c_reaches_the_driver() {
+    // Newer versions of sudo can take the terminal over.
+    let script = r#"
+import os, pty, signal, socket, subprocess, sys, time
+pid, terminal = pty.fork()
+if pid == 0:
+    got = []
+    signal.signal(signal.SIGINT, lambda *_: got.append(1))
+    a, b = socket.socketpair()
+    helper = subprocess.Popen(['/usr/bin/sudo', sys.argv[1], 'bridge', '02:00:00:92:71:01'], stdin=b)
+    b.close()
+    assert a.recv(2) == b'\0\0'
+    print('READY', flush=True)
+    end = time.time() + 5
+    while not got and time.time() < end:
+        time.sleep(0.1)
+    alive = helper.poll() is None
+    a.shutdown(socket.SHUT_RDWR)
+    code = helper.wait()
+    print('RESULT', bool(got), alive, code, flush=True)
+    time.sleep(0.5)
+    os._exit(0)
+text = b''
+while b'READY' not in text:
+    text += os.read(terminal, 1000)
+time.sleep(1)
+os.write(terminal, b'\x03')
+try:
+    while b'RESULT' not in text or not text.endswith(b'\n'):
+        text += os.read(terminal, 1000)
+except OSError:
+    pass
+print(text.decode())
+"#;
+    let program = env!("CARGO_BIN_EXE_ar9271");
+    let result = output("/usr/bin/python3", &["-c", script, program]);
+    println!("{result}");
+    assert!(result.contains("RESULT True True 0"));
+    assert!(output("/sbin/ifconfig", &["feth9271"]).contains("does not exist"));
+}
