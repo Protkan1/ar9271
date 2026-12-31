@@ -275,6 +275,10 @@ impl<T: Transport> Chip<T> {
         Ok(self.tx.pending.len() < MAX_IN_FLIGHT)
     }
 
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.tx.pending.is_empty()
+    }
+
     /// The firmware's own transmit statistics, as it sends them.
     pub(crate) fn transmit_statistics(&mut self) -> Result<Vec<u32>, Error> {
         let body = self.command(WMI_TX_STATS, &[], "transmit statistics")?;

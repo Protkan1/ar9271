@@ -22,30 +22,84 @@ pub const MIN_FRAME: usize = 14;
 const QUEUE: usize = 64;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Writes one frame. An empty one is a signal: the helper is ready, or the
-/// network is up.
-pub fn write_frame(out: &mut impl Write, frame: &[u8]) -> io::Result<()> {
-    let len = u16::try_from(frame.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-    let mut record = Vec::with_capacity(2 + frame.len());
-    record.extend(len.to_be_bytes());
-    record.extend(frame);
+/// What a record on one of the streams between our processes is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Kind {
+    /// An Ethernet frame, either way.
+    Frame,
+    /// The interface exists. To the driver.
+    Ready,
+    /// The network is up, macOS may ask for an address. From the driver.
+    Up,
+    /// Key and name of a network to join; an empty one ends the list.
+    Network,
+    /// The adapter's address, once it and a network are there.
+    Hello,
+    /// Name of the network that was joined.
+    Joined,
+    /// Why something did not work, as text.
+    Problem,
+    /// Look for networks.
+    Scan,
+    /// One of them, see `Nearby`; an empty one ends the list.
+    Nearby,
+    /// The rest is between the commands and the service.
+    Status,
+    Disconnect,
+    /// Name of a known network.
+    Join,
+    Forget,
+    /// It worked; may have a text.
+    Done,
+}
+
+const KINDS: [Kind; 14] = [
+    Kind::Frame,
+    Kind::Ready,
+    Kind::Up,
+    Kind::Network,
+    Kind::Hello,
+    Kind::Joined,
+    Kind::Problem,
+    Kind::Scan,
+    Kind::Nearby,
+    Kind::Status,
+    Kind::Disconnect,
+    Kind::Join,
+    Kind::Forget,
+    Kind::Done,
+];
+
+pub type Record = (Kind, Vec<u8>);
+
+pub fn write_record(out: &mut impl Write, kind: Kind, data: &[u8]) -> io::Result<()> {
+    if data.len() > MAX_FRAME {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut record = Vec::with_capacity(3 + data.len());
+    record.push(kind as u8);
+    record.extend((data.len() as u16).to_be_bytes());
+    record.extend(data);
     out.write_all(&record)
 }
 
-/// Reads one frame, or `None` at the end of the stream.
-pub fn read_frame(from: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
-    let mut len = [0; 2];
-    match from.read_exact(&mut len) {
+/// Reads one record, or `None` at the end of the stream.
+pub fn read_record(from: &mut impl Read) -> io::Result<Option<Record>> {
+    let mut header = [0; 3];
+    match from.read_exact(&mut header) {
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         result => result?,
     }
-    let len = usize::from(u16::from_be_bytes(len));
-    if len != 0 && !(MIN_FRAME..=MAX_FRAME).contains(&len) {
+    let len = usize::from(u16::from_be_bytes([header[1], header[2]]));
+    let kind = KINDS.get(usize::from(header[0])).copied();
+    let Some(kind) = kind.filter(|k| len <= MAX_FRAME && (*k != Kind::Frame || len >= MIN_FRAME))
+    else {
         return Err(io::ErrorKind::InvalidData.into());
-    }
-    let mut frame = vec![0; len];
-    from.read_exact(&mut frame)?;
-    Ok(Some(frame))
+    };
+    let mut data = vec![0; len];
+    from.read_exact(&mut data)?;
+    Ok(Some((kind, data)))
 }
 
 /// Runs `program` as root, connected to the returned stream. `sudo` asks for
@@ -67,7 +121,7 @@ pub fn as_root(program: &Path, args: &[&str]) -> io::Result<(Child, UnixStream)>
 pub struct Bridge {
     helper: Option<Child>,
     stream: Option<UnixStream>,
-    frames: Receiver<Vec<u8>>,
+    records: Receiver<Record>,
 }
 
 impl Bridge {
@@ -90,19 +144,16 @@ impl Bridge {
 
     /// Waits for the helper at the other end to be ready.
     pub fn over(mut stream: UnixStream) -> io::Result<Option<Bridge>> {
-        if read_frame(&mut stream)?.is_none() {
+        if read_record(&mut stream)?.is_none_or(|r| r.0 != Kind::Ready) {
             return Ok(None);
         }
         stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
 
         let mut reader = stream.try_clone()?;
-        let (sender, frames) = sync_channel(QUEUE);
+        let (sender, records) = sync_channel(QUEUE);
         thread::spawn(move || {
-            while let Ok(Some(frame)) = read_frame(&mut reader) {
-                if frame.is_empty() {
-                    continue;
-                }
-                if sender.send(frame).is_err() {
+            while let Ok(Some(record)) = read_record(&mut reader) {
+                if sender.send(record).is_err() {
                     break;
                 }
             }
@@ -110,19 +161,14 @@ impl Bridge {
         Ok(Some(Bridge {
             helper: None,
             stream: Some(stream),
-            frames,
+            records,
         }))
     }
 
-    /// Tells macOS to ask for an address.
-    pub fn network_up(&mut self) -> io::Result<()> {
-        self.write(&[])
-    }
-
-    /// Next frame from macOS, if one is waiting.
-    pub fn next(&mut self) -> io::Result<Option<Vec<u8>>> {
-        match self.frames.try_recv() {
-            Ok(frame) => Ok(Some(frame)),
+    /// Next record from the helper, if one is waiting.
+    pub fn next(&mut self) -> io::Result<Option<Record>> {
+        match self.records.try_recv() {
+            Ok(record) => Ok(Some(record)),
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => Err(io::ErrorKind::BrokenPipe.into()),
         }
@@ -130,14 +176,14 @@ impl Bridge {
 
     pub fn send(&mut self, frame: &[u8]) -> io::Result<()> {
         if (MIN_FRAME..=MAX_FRAME).contains(&frame.len()) {
-            self.write(frame)?;
+            self.tell(Kind::Frame, frame)?;
         }
         Ok(())
     }
 
-    fn write(&mut self, frame: &[u8]) -> io::Result<()> {
+    pub fn tell(&mut self, kind: Kind, data: &[u8]) -> io::Result<()> {
         let stream = self.stream.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
-        write_frame(stream, frame)
+        write_record(stream, kind, data)
     }
 }
 
@@ -158,26 +204,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frames_survive_the_stream() {
-        let mut stream = Vec::new();
-        for len in [0, MIN_FRAME, 60, MAX_FRAME] {
-            write_frame(&mut stream, &vec![len as u8; len]).unwrap();
+    fn records_survive_the_stream() {
+        for (i, kind) in KINDS.into_iter().enumerate() {
+            assert_eq!(kind as usize, i);
+            let mut stream = Vec::new();
+            for len in [MIN_FRAME, 60, MAX_FRAME] {
+                write_record(&mut stream, kind, &vec![len as u8; len]).unwrap();
+            }
+            let mut from = &stream[..];
+            for len in [MIN_FRAME, 60, MAX_FRAME] {
+                let record = read_record(&mut from).unwrap();
+                assert_eq!(record, Some((kind, vec![len as u8; len])));
+            }
+            assert_eq!(read_record(&mut from).unwrap(), None);
         }
-        let mut from = &stream[..];
-        for len in [0, MIN_FRAME, 60, MAX_FRAME] {
-            assert_eq!(read_frame(&mut from).unwrap(), Some(vec![len as u8; len]));
-        }
-        assert_eq!(read_frame(&mut from).unwrap(), None);
     }
 
     #[test]
-    fn bad_lengths_are_refused() {
-        for len in [1, MIN_FRAME - 1, MAX_FRAME + 1, 0xffff] {
-            let mut stream = (len as u16).to_be_bytes().to_vec();
-            stream.resize(2 + len, 0);
-            assert!(read_frame(&mut &stream[..]).is_err());
+    fn bad_records_are_refused() {
+        let record = |kind: u8, len: usize| {
+            let mut stream = vec![kind];
+            stream.extend((len as u16).to_be_bytes());
+            stream.resize(3 + len, 0);
+            stream
+        };
+        for len in [0, 1, MIN_FRAME - 1, MAX_FRAME + 1, 0xffff] {
+            assert!(read_record(&mut &record(0, len)[..]).is_err());
         }
-        // Cut off in the middle of a frame.
-        assert!(read_frame(&mut &[0, 20, 1, 2, 3][..]).is_err());
+        assert!(read_record(&mut &record(1, 0)[..]).is_ok());
+        assert!(read_record(&mut &record(1, MAX_FRAME + 1)[..]).is_err());
+        assert!(read_record(&mut &record(KINDS.len() as u8, 0)[..]).is_err());
+        // Cut off in the middle.
+        assert!(read_record(&mut &[0, 0, 20, 1, 2, 3][..]).is_err());
     }
 }

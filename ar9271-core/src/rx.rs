@@ -195,18 +195,22 @@ impl Beacon {
         Some(beacon)
     }
 
-    /// The name as text; control characters are escaped, since anyone can
-    /// broadcast anything.
     pub fn name(&self) -> String {
-        let text = String::from_utf8_lossy(&self.ssid);
-        text.chars()
-            .flat_map(|c| {
-                let escaped = c.is_control().then(|| c.escape_unicode());
-                let plain = escaped.is_none().then_some(c);
-                escaped.into_iter().flatten().chain(plain)
-            })
-            .collect()
+        readable(&self.ssid)
     }
+}
+
+/// A network name as text; control characters are escaped, since anyone can
+/// broadcast anything.
+pub fn readable(ssid: &[u8]) -> String {
+    let text = String::from_utf8_lossy(ssid);
+    text.chars()
+        .flat_map(|c| {
+            let escaped = c.is_control().then(|| c.escape_unicode());
+            let plain = escaped.is_none().then_some(c);
+            escaped.into_iter().flatten().chain(plain)
+        })
+        .collect()
 }
 
 /// Security from an RSN element, by its key management suites.

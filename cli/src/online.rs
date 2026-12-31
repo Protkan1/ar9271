@@ -8,14 +8,15 @@ use std::time::{Duration, Instant};
 
 use ar9271_core::eeprom::Eeprom;
 use ar9271_core::radio;
-use ar9271_core::station::{Offer, Station, StationError};
+use ar9271_core::station::{self, Offer, Station, StationError};
 use ar9271_core::usb::{Adapter, Error};
 use ar9271_core::wpa;
 
-use crate::bridge::{Bridge, MIN_FRAME, read_frame, write_frame};
-use crate::connect::{Network, explain, find, finish, join, pick};
+use crate::bridge::{Bridge, Kind, read_record, write_record};
+use crate::connect::{Network, explain, finish, join, nearby, pick};
+use crate::control::{Nearby, Secret};
 use crate::helper::{from_stdin, is_root};
-use crate::service;
+use crate::{SHORT_DWELL, listen, service};
 
 const RETRY_FIRST: Duration = Duration::from_secs(2);
 const RETRY_LAST: Duration = Duration::from_secs(60);
@@ -23,6 +24,8 @@ const RETRY_LAST: Duration = Duration::from_secs(60);
 const SEARCH_INTERVAL: Duration = Duration::from_secs(5);
 /// A connection that lasted this long was a good one.
 const STABLE: Duration = Duration::from_secs(60);
+/// Looks for a network that was just asked for.
+const SEARCHES: u32 = 2;
 /// Attempts in a row before macOS gets its own card back.
 const TRIES: u32 = 4;
 /// About ten beacons. The radio is restarted then.
@@ -66,7 +69,7 @@ pub fn connect() -> Result<bool, Error> {
         return Ok(false);
     }
     if service::installed() {
-        println!("Zaten açılışta kendiliğinden bağlanıyor. Kaldırmak için: ar9271 uninstall");
+        println!("HATA: önce bağlantıyı kesin: ar9271 disconnect");
         return Ok(false);
     }
     let Some((network, key)) = pick()? else {
@@ -88,32 +91,60 @@ pub fn connect() -> Result<bool, Error> {
     };
     stop_on_signals();
     println!("Durdurmak için Control + C.");
-    keep_online(&mut bridge, network, key);
+    let known = [Secret {
+        key,
+        ssid: network.heard.beacon.ssid.clone(),
+    }];
+    keep_online(&mut bridge, network, &known[0]);
     println!("\nKapatılıyor, Mac kendi kartına dönüyor.");
     Ok(stopped())
 }
 
-/// The driver of the background service, without privileges. Gets the
-/// network's key and name over its input, waits for the adapter and the
-/// network, and ends when either is gone for good.
-pub fn drive() -> ExitCode {
+/// The driver of the background service, without privileges. Gets the known
+/// networks over its input, waits for the adapter and one of them, and ends
+/// when either is gone for good. With `once` it does not wait.
+pub fn drive(once: bool) -> ExitCode {
     stop_on_signals();
     let result = from_stdin().and_then(|mut stream| {
-        let secret = read_frame(&mut stream)?.ok_or(io::ErrorKind::UnexpectedEof)?;
-        let (key, ssid) = secret
-            .split_first_chunk::<32>()
-            .ok_or(io::ErrorKind::InvalidData)?;
-        let Some(network) = search(ssid) else {
-            return Ok(());
+        let mut known = Vec::new();
+        loop {
+            match read_record(&mut stream)? {
+                Some((Kind::Network, data)) if data.is_empty() => break,
+                Some((Kind::Network, data)) => {
+                    known.push(Secret::parse(&data).ok_or(io::ErrorKind::InvalidData)?);
+                }
+                _ => return Err(io::ErrorKind::InvalidData.into()),
+            }
+        }
+        let (network, secret) = match search(&known, once) {
+            Ok(Some(found)) => found,
+            Ok(None) => return Ok(()),
+            Err(problem) => return write_record(&mut stream, Kind::Problem, problem.as_bytes()),
         };
-        let mut hello = [0; MIN_FRAME];
-        hello[..6].copy_from_slice(&network.own.0);
-        write_frame(&mut stream, &hello)?;
+        write_record(&mut stream, Kind::Hello, &network.own.0)?;
         if let Some(mut bridge) = Bridge::over(stream)? {
-            keep_online(&mut bridge, network, *key);
+            keep_online(&mut bridge, network, secret);
         }
         Ok(())
     });
+    end(result)
+}
+
+/// Looks for networks once, for the service.
+pub fn survey() -> ExitCode {
+    stop_on_signals();
+    end(from_stdin().and_then(|mut stream| match nearby() {
+        Ok((list, _)) => {
+            for heard in &list {
+                write_record(&mut stream, Kind::Nearby, &Nearby::from(heard).to_bytes())?;
+            }
+            write_record(&mut stream, Kind::Nearby, &[])
+        }
+        Err(e) => write_record(&mut stream, Kind::Problem, problem(&e).as_bytes()),
+    }))
+}
+
+fn end(result: io::Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -123,22 +154,45 @@ pub fn drive() -> ExitCode {
     }
 }
 
-fn search(ssid: &[u8]) -> Option<Network> {
+fn problem(e: &Error) -> String {
+    match e {
+        Error::NotFound => "adaptör takılı değil".into(),
+        e => e.to_string(),
+    }
+}
+
+/// The first of the known networks that is there.
+fn choose(known: &[Secret]) -> Result<Option<(Network, &Secret)>, Error> {
+    let (list, own) = nearby()?;
+    Ok(known.iter().find_map(|secret| {
+        let usable =
+            |n: &&crate::Heard| n.beacon.ssid == secret.ssid && station::check(&n.beacon).is_ok();
+        let heard = list.iter().find(usable)?.clone();
+        Some((Network { heard, own }, secret))
+    }))
+}
+
+/// Waits for a known network, or tells what is missing if `once`.
+fn search(known: &[Secret], once: bool) -> Result<Option<(Network, &Secret)>, String> {
     let mut told = String::new();
+    let mut tries = 0;
     while !stopped() {
-        let problem = match find(ssid) {
-            Ok(Some(network)) => return Some(network),
-            Ok(None) => "Ağ duyulmuyor, bekleniyor.".to_owned(),
-            Err(Error::NotFound) => "Adaptör takılı değil, bekleniyor.".to_owned(),
-            Err(e) => format!("HATA: {e}"),
+        let problem = match choose(known) {
+            Ok(Some(found)) => return Ok(Some(found)),
+            Ok(None) => "ağ duyulmuyor".into(),
+            Err(e) => problem(&e),
         };
+        tries += 1;
+        if once && tries >= SEARCHES {
+            return Err(problem);
+        }
         if problem != told {
-            println!("{problem}");
+            println!("Bekleniyor: {problem}.");
             told = problem;
         }
-        pause(SEARCH_INTERVAL);
+        pause(if once { RETRY_FIRST } else { SEARCH_INTERVAL });
     }
-    None
+    Ok(None)
 }
 
 enum Lost {
@@ -147,19 +201,21 @@ enum Lost {
 }
 
 /// Joins the network again and again, until it is stopped or gone.
-fn keep_online(bridge: &mut Bridge, mut network: Network, key: [u8; 32]) {
+fn keep_online(bridge: &mut Bridge, mut network: Network, secret: &Secret) {
     let mut announced = false;
     let mut failures = 0;
     let mut delay = RETRY_FIRST;
     while !stopped() {
-        match join(&network, key, Offer::FULL, false) {
-            Ok(Some((mut station, eeprom))) => {
+        match join(&network, secret.key, Offer::FULL, false) {
+            Ok(Ok((mut station, eeprom))) => {
                 let started = Instant::now();
                 let up = if announced {
                     Ok(())
                 } else {
                     announced = true;
-                    bridge.network_up().map_err(Lost::Bridge)
+                    let told = bridge.tell(Kind::Joined, &secret.ssid);
+                    told.and_then(|()| bridge.tell(Kind::Up, &[]))
+                        .map_err(Lost::Bridge)
                 };
                 let channel = network.heard.channel;
                 let result = up.and_then(|()| serve(&mut station, bridge, &eeprom, channel));
@@ -187,8 +243,11 @@ fn keep_online(bridge: &mut Bridge, mut network: Network, key: [u8; 32]) {
                 }
             }
             // A wrong password will not become right.
-            Ok(None) if !announced => return,
-            Ok(None) => failures += 1,
+            Ok(Err(why)) if !announced => {
+                let _ = bridge.tell(Kind::Problem, why.as_bytes());
+                return;
+            }
+            Ok(Err(_)) => failures += 1,
             Err(e) => {
                 log::error!("{e}");
                 println!("HATA: {e}");
@@ -205,7 +264,7 @@ fn keep_online(bridge: &mut Bridge, mut network: Network, key: [u8; 32]) {
         // Access points move to other channels.
         if failures > 0
             && !stopped()
-            && let Ok(Some(found)) = find(&network.heard.beacon.ssid)
+            && let Ok(Some((found, _))) = choose(std::slice::from_ref(secret))
         {
             network = found;
         }
@@ -237,8 +296,14 @@ fn serve(
             if !station.has_room().map_err(Lost::Network)? {
                 break;
             }
-            let Some(frame) = bridge.next().map_err(Lost::Bridge)? else {
-                break;
+            let frame = match bridge.next().map_err(Lost::Bridge)? {
+                Some((Kind::Frame, frame)) => frame,
+                Some((Kind::Scan, _)) => {
+                    look_around(station, bridge, eeprom, channel)?;
+                    break;
+                }
+                Some(_) => continue,
+                None => break,
             };
             // Only the driver itself talks to the access point about keys.
             if frame[12..14] != wpa::ETHERTYPE_EAPOL.to_be_bytes() {
@@ -264,4 +329,24 @@ fn serve(
         }
     }
     Ok(())
+}
+
+/// Looks for networks on all channels while the connection waits.
+fn look_around(
+    station: &mut Station<Adapter>,
+    bridge: &mut Bridge,
+    eeprom: &Eeprom,
+    channel: u8,
+) -> Result<(), Lost> {
+    let network = |e: Error| Lost::Network(e.into());
+    station.suspend().map_err(Lost::Network)?;
+    let list = listen(station.chip(), eeprom, SHORT_DWELL, false).map_err(network)?;
+    station
+        .resume(eeprom, radio::frequency(channel).unwrap())
+        .map_err(Lost::Network)?;
+    for heard in &list {
+        let nearby = Nearby::from(heard).to_bytes();
+        bridge.tell(Kind::Nearby, &nearby).map_err(Lost::Bridge)?;
+    }
+    bridge.tell(Kind::Nearby, &[]).map_err(Lost::Bridge)
 }

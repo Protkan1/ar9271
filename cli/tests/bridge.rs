@@ -9,6 +9,7 @@
 mod bridge;
 
 use std::collections::VecDeque;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
-use bridge::Bridge;
+use bridge::{Bridge, Kind};
 use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp;
@@ -144,7 +145,7 @@ fn router(mut bridge: Bridge, stop: Arc<AtomicBool>) {
 
     while !stop.load(Ordering::Relaxed) {
         let mut idle = true;
-        while let Some(frame) = bridge.next().unwrap() {
+        while let Some((_, frame)) = bridge.next().unwrap() {
             idle = false;
             // The stack would claim every address, also the one just leased.
             if frame[12..14] == [8, 6] && frame[38..42] != ROUTER {
@@ -220,7 +221,7 @@ fn macos_uses_the_bridge() {
         let mut bridge = Bridge::start(program, HOST_MAC)
             .unwrap()
             .expect("no helper");
-        bridge.network_up().unwrap();
+        bridge.tell(Kind::Up, &[]).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let network = {
             let stop = stop.clone();
@@ -243,6 +244,14 @@ fn macos_uses_the_bridge() {
         println!("{ping}");
         assert!(ping.contains(" 0.0% packet loss"));
 
+        // Something takes the network away from macOS.
+        output(
+            "/usr/bin/sudo",
+            &["/usr/sbin/ipconfig", "set", "feth9271", "NONE"],
+        );
+        wait_for("loss", || !default_route().ends_with("feth9271"));
+        wait_for("route again", || default_route().ends_with("feth9271"));
+
         stop.store(true, Ordering::Relaxed);
         network.join().unwrap();
         let gone = output("/sbin/ifconfig", &["feth9271"]);
@@ -261,7 +270,7 @@ fn a_killed_driver_leaves_nothing_behind() {
          a,b=socket.socketpair()\n\
          subprocess.Popen(['/usr/bin/sudo','{program}','bridge','02:00:00:92:71:01'],stdin=b)\n\
          b.close()\n\
-         assert a.recv(2)==b'\\0\\0'\n\
+         assert a.recv(3)==b'\\1\\0\\0'\n\
          subprocess.check_call(['/sbin/ifconfig','feth9271'])\n\
          os.kill(os.getpid(),signal.SIGKILL)\n"
     );
@@ -284,7 +293,7 @@ if pid == 0:
     a, b = socket.socketpair()
     helper = subprocess.Popen(['/usr/bin/sudo', sys.argv[1], 'bridge', '02:00:00:92:71:01'], stdin=b)
     b.close()
-    assert a.recv(2) == b'\0\0'
+    assert a.recv(3) == b'\1\0\0'
     print('READY', flush=True)
     end = time.time() + 5
     while not got and time.time() < end:
@@ -321,7 +330,7 @@ fn the_service_comes_and_goes() {
     // A key and a network name.
     let secret = [&[0xa5; 32][..], b"test network"].concat();
     let (mut child, mut stream) = bridge::as_root(program, &["install-root"]).unwrap();
-    bridge::write_frame(&mut stream, &secret).unwrap();
+    bridge::write_record(&mut stream, Kind::Network, &secret).unwrap();
     assert!(child.wait().unwrap().success());
 
     let processes = || output("/bin/ps", &["-axo", "user,command"]);
@@ -342,10 +351,10 @@ fn the_service_comes_and_goes() {
     );
     // There is no adapter here.
     let log = || output("/bin/cat", &["/Library/Logs/ar9271.log"]);
-    wait_for("log", || log().contains("Adaptör takılı değil"));
+    wait_for("log", || log().contains("adaptör takılı değil"));
     println!("{}", log());
     // Not for ordinary users.
-    let key = "/Library/Application Support/ar9271.key";
+    let key = "/Library/Application Support/ar9271.networks";
     assert!(Path::new(key).exists());
     let denied = std::fs::read(key).unwrap_err();
     assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
@@ -354,10 +363,56 @@ fn the_service_comes_and_goes() {
         output("/bin/ls", &["-le", "/Library/PrivilegedHelperTools"])
     );
 
+    // The commands, through the link.
+    let run = |command: &str| {
+        let answer = output("/usr/local/bin/ar9271", &[command]);
+        println!("{command}: {answer}");
+        answer
+    };
+    assert!(run("status").contains("Kayıtlı ağlar: test network"));
+    assert!(run("scan").contains("adaptör takılı değil"));
+    wait_for("driver again", || processes().contains("ar9271 drive"));
+    assert!(run("disconnect").contains("BAĞLANTI KESİLDİ"));
+    assert!(!processes().contains("ar9271 drive"));
+    assert!(run("status").contains("bağlantı kesildi"));
+
+    // A network that cannot be joined leaves everything as it was.
+    let ask = |kind, data: &[u8]| {
+        let mut stream = UnixStream::connect("/var/run/ar9271.sock").unwrap();
+        bridge::write_record(&mut stream, kind, data).unwrap();
+        loop {
+            let (kind, data) = bridge::read_record(&mut stream).unwrap().unwrap();
+            if matches!(kind, Kind::Done | Kind::Problem) {
+                return (kind, String::from_utf8(data).unwrap());
+            }
+        }
+    };
+    let other = [&[0x5a; 32][..], b"another"].concat();
+    let answer = ask(Kind::Network, &other);
+    println!("{answer:?}");
+    assert_eq!(answer, (Kind::Problem, "adaptör takılı değil".into()));
+    let status = run("status");
+    assert!(status.contains("bağlantı kesildi") && !status.contains("another"));
+    assert_eq!(ask(Kind::Join, b"another").0, Kind::Problem);
+    assert_eq!(ask(Kind::Frame, &[0; 14]).0, Kind::Problem);
+    println!("{}", output("/bin/ls", &["-l", "/var/run/ar9271.sock"]));
+
+    // An update keeps the networks, and connects again.
+    let (mut child, mut stream) = bridge::as_root(program, &["install-root"]).unwrap();
+    bridge::write_record(&mut stream, Kind::Network, &[]).unwrap();
+    assert!(child.wait().unwrap().success());
+    wait_for("driver after the update", || {
+        processes().contains("ar9271 drive")
+    });
+    assert!(run("status").contains("Kayıtlı ağlar: test network"));
+    assert_eq!(ask(Kind::Forget, b"test network").0, Kind::Done);
+    assert!(run("status").contains("kayıtlı ağ yok"));
+
     let (mut child, _stream) = bridge::as_root(program, &["uninstall-root"]).unwrap();
     assert!(child.wait().unwrap().success());
     assert!(!processes().contains("Tools/ar9271"));
     assert!(!Path::new("/Library/PrivilegedHelperTools/ar9271").exists());
     assert!(!Path::new("/Library/LaunchDaemons/io.github.ar9271.plist").exists());
     assert!(!Path::new(key).exists());
+    assert!(std::fs::symlink_metadata("/usr/local/bin/ar9271").is_err());
 }
