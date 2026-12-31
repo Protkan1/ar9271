@@ -6,7 +6,7 @@
 
 use std::ffi::{CStr, c_char, c_int};
 use std::net::TcpListener;
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::ptr;
 use std::{fs, io};
 
@@ -49,6 +49,11 @@ pub fn confine() -> io::Result<()> {
 /// For the tests: what is still possible afterwards.
 pub fn check() -> ExitCode {
     let file = "/private/tmp/ar9271-confined";
+    // Ends by itself when its input closes.
+    let other = Command::new("/bin/cat").stdin(Stdio::piped()).spawn();
+    let Ok(other) = other else {
+        return ExitCode::FAILURE;
+    };
     let attempts = || {
         [
             ("users", fs::read_dir("/Users").is_ok()),
@@ -57,7 +62,7 @@ pub fn check() -> ExitCode {
             (
                 "signal",
                 // SAFETY: signal 0 only asks whether it would be allowed.
-                unsafe { libc::kill(libc::getppid(), 0) } == 0,
+                unsafe { libc::kill(other.id() as libc::pid_t, 0) } == 0,
             ),
             ("program", Command::new("/usr/bin/true").status().is_ok()),
         ]
