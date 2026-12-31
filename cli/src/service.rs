@@ -107,6 +107,10 @@ pub fn install() -> Result<bool, Error> {
         let Some((network, key)) = pick()? else {
             return Ok(false);
         };
+        if key.is_none() {
+            println!("HATA: ilk kurulum için parolası olan bir ağ seçin.");
+            return Ok(false);
+        }
         println!("\nParola deneniyor.");
         let Ok((station, _)) = join(&network, key.clone(), Offer::FULL, false)? else {
             return Ok(false);
@@ -393,14 +397,17 @@ fn icon_plist() -> String {
     )
 }
 
-/// Each network after its length.
+/// Each network after its length: the key, then the name. Networks without
+/// encryption are only known until the Mac restarts, since it would join
+/// anybody who uses their name.
 fn save(networks: &[Secret]) -> io::Result<()> {
     // Large enough from the start, since growing would leave copies behind.
     let mut data = Zeroizing::new(Vec::with_capacity(networks.len() * 65));
     for network in networks {
-        let bytes = network.to_bytes();
-        data.push(bytes.len() as u8);
-        data.extend(&*bytes);
+        let Some(key) = &network.key else { continue };
+        data.push((key.len() + network.ssid.len()) as u8);
+        data.extend(&key[..]);
+        data.extend(&network.ssid);
     }
     write(NETWORKS, 0o600, &data)?;
     let _ = fs::remove_file(OLD_KEY);
@@ -410,7 +417,7 @@ fn save(networks: &[Secret]) -> io::Result<()> {
 fn load() -> io::Result<Vec<Secret>> {
     let data = match fs::read(NETWORKS) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let old = Secret::parse(&Zeroizing::new(fs::read(OLD_KEY)?));
+            let old = parse_saved(&Zeroizing::new(fs::read(OLD_KEY)?));
             return old
                 .map(|s| vec![s])
                 .ok_or(io::ErrorKind::InvalidData.into());
@@ -420,11 +427,19 @@ fn load() -> io::Result<Vec<Secret>> {
     parse_networks(&data).ok_or(io::ErrorKind::InvalidData.into())
 }
 
+fn parse_saved(network: &[u8]) -> Option<Secret> {
+    let (key, ssid) = network.split_first_chunk::<32>()?;
+    (1..=32).contains(&ssid.len()).then(|| Secret {
+        key: Some((*key).into()),
+        ssid: ssid.to_vec(),
+    })
+}
+
 fn parse_networks(mut data: &[u8]) -> Option<Vec<Secret>> {
     let mut networks = Vec::new();
     while let Some((len, rest)) = data.split_first() {
         let (network, rest) = rest.split_at_checked(usize::from(*len))?;
-        networks.push(Secret::parse(network)?);
+        networks.push(parse_saved(network)?);
         data = rest;
     }
     Some(networks)
@@ -598,7 +613,9 @@ impl Service {
                 if s.heard.len() < 256
                     && let Some(mut nearby) = Nearby::parse(data)
                 {
-                    nearby.known = s.networks.iter().any(|n| n.ssid == nearby.ssid);
+                    let known =
+                        |n: &Secret| n.ssid == nearby.ssid && n.key.is_none() == nearby.open;
+                    nearby.known = s.networks.iter().any(known);
                     s.heard.push(nearby);
                 }
             }
@@ -709,7 +726,11 @@ impl Service {
         match state.verdict.take().filter(|_| answered) {
             Some(Ok(())) => {
                 state.disconnected = false;
-                Ok(format!("BAĞLANDI: {name}. Ağ kaydedildi."))
+                let open = state.networks.first().is_some_and(|n| n.key.is_none());
+                Ok(match open {
+                    true => format!("BAĞLANDI: {name}. Şifresiz olduğu için kaydedilmedi."),
+                    false => format!("BAĞLANDI: {name}. Ağ kaydedildi."),
+                })
             }
             Some(Err(problem)) => Err(problem),
             None => {

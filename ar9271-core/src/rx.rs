@@ -248,6 +248,11 @@ impl Beacon {
         readable(&self.ssid)
     }
 
+    /// Without any encryption.
+    pub fn is_open(&self) -> bool {
+        self.security == Security::Open
+    }
+
     /// The other half of the network's channel, if it has 40 MHz.
     pub fn second(&self) -> Option<Second> {
         self.high_throughput?.second

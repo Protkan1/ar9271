@@ -22,7 +22,7 @@ fn run(program: &str, args: &[&str]) -> String {
 fn updates_itself() {
     let program = env!("CARGO_BIN_EXE_ar9271");
     let link = "/usr/local/bin/ar9271";
-    let secret = [&[0xa5; 32][..], b"test network"].concat();
+    let secret = [&[1][..], &[0xa5; 32], b"test network"].concat();
     let (mut child, mut stream) = bridge::as_root(Path::new(program), &["install-root"]).unwrap();
     bridge::write_record(&mut stream, bridge::Kind::Network, &secret).unwrap();
     assert!(child.wait().unwrap().success());

@@ -381,7 +381,7 @@ fn the_driver_is_confined() {
 fn the_service_comes_and_goes() {
     let program = Path::new(env!("CARGO_BIN_EXE_ar9271"));
     // A key and a network name.
-    let secret = [&[0xa5; 32][..], b"test network"].concat();
+    let secret = [&[1][..], &[0xa5; 32], b"test network"].concat();
     let (mut child, mut stream) = bridge::as_root(program, &["install-root"]).unwrap();
     bridge::write_record(&mut stream, Kind::Network, &secret).unwrap();
     assert!(child.wait().unwrap().success());
@@ -447,7 +447,7 @@ fn the_service_comes_and_goes() {
             }
         }
     };
-    let other = [&[0x5a; 32][..], b"another"].concat();
+    let other = [&[1][..], &[0x5a; 32], b"another"].concat();
     let answer = ask(Kind::Network, &other);
     println!("{answer:?}");
     assert_eq!(answer, (Kind::Problem, "adaptör takılı değil".into()));

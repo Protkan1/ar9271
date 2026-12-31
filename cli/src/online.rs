@@ -170,7 +170,7 @@ fn choose(known: &[Secret]) -> Result<Option<(Network, &Secret)>, Error> {
     let (list, own) = nearby()?;
     Ok(known.iter().find_map(|secret| {
         let usable =
-            |n: &&crate::Heard| n.beacon.ssid == secret.ssid && station::check(&n.beacon).is_ok();
+            |n: &&crate::Heard| secret.matches(&n.beacon) && station::check(&n.beacon).is_ok();
         let heard = list.iter().find(usable)?.clone();
         Some((Network { heard, own }, secret))
     }))

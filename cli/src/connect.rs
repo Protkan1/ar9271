@@ -24,8 +24,8 @@ pub struct Network {
     pub own: Mac,
 }
 
-/// Lets the user pick a network and asks for its password.
-pub fn pick() -> Result<Option<(Network, Key<32>)>, Error> {
+/// Lets the user pick a network and asks for its password, if it has one.
+pub fn pick() -> Result<Option<(Network, Option<Key<32>>)>, Error> {
     println!("Ağlar aranıyor...");
     let (mut chip, eeprom) = start(1)?;
     let mut list = listen(&mut chip, &eeprom, DWELL, true)?;
@@ -37,8 +37,16 @@ pub fn pick() -> Result<Option<(Network, Key<32>)>, Error> {
     let Some(network) = choose(list) else {
         return Ok(None);
     };
-    let Some(master_key) = ask_key(&network.beacon.ssid) else {
-        return Ok(None);
+    let master_key = if network.beacon.is_open() {
+        if !accept_open() {
+            return Ok(None);
+        }
+        None
+    } else {
+        let Some(key) = ask_key(&network.beacon.ssid) else {
+            return Ok(None);
+        };
+        Some(key)
     };
 
     let own = eeprom.mac();
@@ -63,7 +71,7 @@ pub fn nearby() -> Result<(Vec<Heard>, Mac), Error> {
 /// Joins a network, or tells why that failed.
 pub fn join(
     network: &Network,
-    master_key: Key<32>,
+    master_key: Option<Key<32>>,
     offer: Offer,
     calibrated: bool,
 ) -> Result<Result<(Station<Adapter>, Eeprom), String>, Error> {
@@ -81,6 +89,10 @@ pub fn join(
     }
     let started = Instant::now();
     let mac = eeprom.mac();
+    let encryption = match master_key {
+        Some(_) => "WPA2 anahtarları kuruldu",
+        None => "ŞİFRESİZ",
+    };
     let station = match Station::join(chip, mac, network.beacon.clone(), master_key, offer) {
         Ok(station) => station,
         Err((e, chip)) => {
@@ -92,7 +104,7 @@ pub fn join(
         }
     };
     println!(
-        "BAĞLANDI ({} ms), WPA2 anahtarları kuruldu, {} MHz.",
+        "BAĞLANDI ({} ms), {encryption}, {} MHz.",
         started.elapsed().as_millis(),
         if channel.is_wide() { 40 } else { 20 }
     );
@@ -142,11 +154,16 @@ fn choose(list: Vec<Heard>) -> Option<Heard> {
     }
     for (i, n) in usable.iter().enumerate() {
         println!(
-            "{:>3}  {}  ({} dBm, kanal {})",
+            "{:>3}  {}  ({} dBm, kanal {}{})",
             i + 1,
             n.beacon.name(),
             n.signal_dbm,
-            n.channel
+            n.channel,
+            if n.beacon.is_open() {
+                ", ŞİFRESİZ"
+            } else {
+                ""
+            }
         );
     }
     let n = ask_number("Ağ numarası: ", usable.len())?;
@@ -170,6 +187,18 @@ pub fn ask_number(question: &str, count: usize) -> Option<usize> {
         }
         println!("1 ile {count} arasında bir numara yazın. Vazgeçmek için Control + C.");
     }
+}
+
+pub const OPEN_WARNING: &str = "Bu ağ şifresiz: yakındaki herkes trafiğinizi izleyebilir. \
+     HTTPS kullanan sitelerin içeriği görünmez, ama hangi sitelere girdiğiniz görünür.";
+
+pub fn accept_open() -> bool {
+    println!("{OPEN_WARNING}");
+    print!("Yine de bağlanılsın mı? (e/h): ");
+    let _ = stdout().flush();
+    let mut line = String::new();
+    let read = stdin().read_line(&mut line).is_ok();
+    read && matches!(line.trim(), "e" | "E" | "evet")
 }
 
 /// Asks for the password on the terminal, without showing or logging it.
@@ -202,6 +231,9 @@ pub fn explain(e: &StationError) -> String {
             wpa::Unsupported::ManagementProtection => "zorunlu yönetim çerçevesi koruması",
         }
         .into(),
+        StationError::OtherSecurity => {
+            "bu adla başka bir şifreleme kullanan bir ağ var, güvenlik için bağlanılmadı".into()
+        }
         StationError::Rates => "desteklenmeyen hız zorunlu".into(),
         StationError::NoAnswer(what) => format!("modem cevap vermedi ({what})"),
         StationError::Refused { what, status } => {
