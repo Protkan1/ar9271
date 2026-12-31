@@ -264,7 +264,7 @@ fn listen(
     let mut counts = String::new();
     for channel in 1..=13 {
         chip.tune(eeprom, Channel::new(channel).unwrap())?;
-        let (mut good, mut damaged) = (0, 0);
+        let (mut good, mut damaged, mut strongest) = (0, 0, i32::MIN);
         let deadline = Instant::now() + dwell;
         while let Some(data) = chip.receive_data(deadline)? {
             for packet in stream.push(&data) {
@@ -272,6 +272,7 @@ fn listen(
                     log::warn!("unreadable packet of {} bytes", packet.len());
                     continue;
                 };
+                strongest = strongest.max(rx.signal_dbm);
                 if rx.damaged() {
                     damaged += 1;
                     continue;
@@ -296,7 +297,10 @@ fn listen(
             }
         }
         if !show {
-            counts += &format!(" {channel}:{good}/{damaged}");
+            counts += &format!("\n  {channel}: {good}/{damaged}");
+            if good + damaged > 0 {
+                counts += &format!(", en güçlüsü {strongest} dBm");
+            }
             continue;
         }
         let floor = match chip.noise_floor()? {
@@ -308,7 +312,7 @@ fn listen(
     let mut list: Vec<_> = networks.into_values().collect();
     list.sort_by_key(|n| -n.signal_dbm);
     if !show {
-        println!("Tarama, kanal:sağlam/bozuk çerçeve{counts}");
+        println!("Tarama, kanal: sağlam/bozuk çerçeve{counts}");
         for n in &list {
             if let Err(e) = ar9271_core::station::check(&n.beacon) {
                 println!(

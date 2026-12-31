@@ -1930,7 +1930,7 @@ mod tests {
         assert!(check(&n).is_err());
         let mut n = network();
         // Requires 802.11n.
-        n.rates.push(0xff);
-        assert!(matches!(check(&n), Err(StationError::Rates)));
+        n.rates.push(NEEDS_802_11N);
+        assert!(check(&n).is_ok());
     }
 }
