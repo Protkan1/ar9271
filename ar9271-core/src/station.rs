@@ -104,6 +104,8 @@ const MIN_RATES: usize = 4;
 pub enum StationError {
     Driver(Error),
     Unsupported(Unsupported),
+    /// A key for a network without encryption, or the other way round.
+    OtherSecurity,
     /// The network requires a rate this driver does not have.
     Rates,
     NoAnswer(&'static str),
@@ -134,6 +136,9 @@ impl fmt::Display for StationError {
         match self {
             StationError::Driver(e) => e.fmt(f),
             StationError::Unsupported(u) => write!(f, "unsupported network security: {u:?}"),
+            StationError::OtherSecurity => {
+                write!(f, "the network has other security than expected")
+            }
             StationError::Rates => write!(f, "the network requires unsupported rates"),
             StationError::NoAnswer(what) => write!(f, "no answer to {what}"),
             StationError::Refused { what, status } => write!(f, "{what} refused, status {status}"),
@@ -233,7 +238,8 @@ pub struct Station<T> {
     network: Beacon,
     offer: Offer,
     stream: Stream,
-    supplicant: Supplicant,
+    /// None in a network without encryption.
+    supplicant: Option<Supplicant>,
     /// Handshake messages answered.
     answers: usize,
     tx_key: Option<TxKey>,
@@ -269,9 +275,11 @@ fn common_rates(network: &[u8]) -> Option<Vec<u8>> {
 
 /// Whether `Station::join` can work with this network.
 pub fn check(network: &Beacon) -> Result<(), StationError> {
-    let rsn = network.rsn.as_deref();
-    let rsn = rsn.ok_or(StationError::Unsupported(Unsupported::NoRsn))?;
-    wpa::check_rsn(rsn).map_err(StationError::Unsupported)?;
+    match &network.rsn {
+        Some(rsn) => wpa::check_rsn(rsn).map_err(StationError::Unsupported)?,
+        None if network.is_open() => {}
+        None => return Err(StationError::Unsupported(Unsupported::NoRsn)),
+    }
     common_rates(&network.rates).ok_or(StationError::Rates)?;
     Ok(())
 }
@@ -293,13 +301,25 @@ impl<T: Transport> Station<T> {
         chip: Chip<T>,
         own: Mac,
         network: Beacon,
-        master_key: Key<32>,
+        master_key: Option<Key<32>>,
         offer: Offer,
     ) -> Result<Self, (StationError, Chip<T>)> {
         if let Err(e) = check(&network) {
             return Err((e, chip));
         }
-        let rsn = network.rsn.clone().unwrap();
+        // Never without encryption where a key was expected: anyone can use
+        // the name of a network.
+        let supplicant = match (master_key, &network.rsn) {
+            (Some(key), Some(rsn)) => Some(Supplicant::new(
+                key,
+                own,
+                network.bssid,
+                rsn.clone(),
+                random,
+            )),
+            (None, None) => None,
+            _ => return Err((StationError::OtherSecurity, chip)),
+        };
         let bundling = if offer.high_throughput && network.high_throughput.is_some() {
             Bundling::Asking(0, None)
         } else {
@@ -309,7 +329,7 @@ impl<T: Transport> Station<T> {
             channel: chip.channel,
             bundling,
             next_sequence: 0,
-            supplicant: Supplicant::new(master_key, own, network.bssid, rsn, random),
+            supplicant,
             chip,
             own,
             network,
@@ -378,7 +398,7 @@ impl<T: Transport> Station<T> {
         self.identify()?;
 
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-        while self.tx_key.is_none() {
+        while self.supplicant.is_some() && self.tx_key.is_none() {
             let answered = self.answers > 0;
             match self.step(deadline, None) {
                 Ok(_) => {}
@@ -510,7 +530,10 @@ impl<T: Transport> Station<T> {
 
     fn association_request(&self, rates: &[u8]) -> Vec<u8> {
         const LISTEN_INTERVAL: u16 = 10;
-        let mut capabilities = CAPABILITY_ESS | CAPABILITY_PRIVACY;
+        let mut capabilities = CAPABILITY_ESS;
+        if self.supplicant.is_some() {
+            capabilities |= CAPABILITY_PRIVACY;
+        }
         let mut wanted = CAPABILITY_SHORT_SLOT;
         if self.offer.basic_rates {
             wanted |= CAPABILITY_SHORT_PREAMBLE;
@@ -537,7 +560,9 @@ impl<T: Transport> Station<T> {
         if !more.is_empty() {
             element(50, more);
         }
-        element(48, &RSN_BODY);
+        if self.supplicant.is_some() {
+            element(48, &RSN_BODY);
+        }
         if self.offer.high_throughput {
             element(45, &high_throughput(self.channel.is_wide()));
         }
@@ -896,6 +921,8 @@ impl<T: Transport> Station<T> {
         }
 
         let protected = frame[1] & PROTECTED != 0;
+        // Everything in the clear, or, with keys, only the handshake.
+        let open = self.supplicant.is_none();
         let body = if protected {
             let Some(id) = ccmp::key_id(frame, header_len) else {
                 return Ok(());
@@ -927,7 +954,7 @@ impl<T: Transport> Station<T> {
 
         if aggregate {
             // Only 802.11n data, never the handshake or anything in the clear.
-            if protected && !group {
+            if (protected || open) && !group {
                 self.aggregate(&body);
             }
             return Ok(());
@@ -939,14 +966,13 @@ impl<T: Transport> Station<T> {
             return Ok(());
         };
         if ethertype == ETHERTYPE_EAPOL.to_be_bytes() {
-            return if group {
+            return if group || open {
                 Ok(())
             } else {
                 self.eapol(payload, protected)
             };
         }
-        // Only the handshake may be in the clear.
-        if !protected {
+        if !protected && !open {
             return Ok(());
         }
         self.counters.received += 1;
@@ -983,11 +1009,14 @@ impl<T: Transport> Station<T> {
     }
 
     fn eapol(&mut self, message: &[u8], protected: bool) -> Result<(), StationError> {
+        let Some(supplicant) = &mut self.supplicant else {
+            return Ok(());
+        };
         let Action {
             reply,
             pairwise,
             group,
-        } = match self.supplicant.handle(message) {
+        } = match supplicant.handle(message) {
             Ok(action) => action,
             Err(e) => {
                 log::info!("handshake message ignored: {e:?}");
@@ -1036,10 +1065,10 @@ impl<T: Transport> Station<T> {
         Ok(room)
     }
 
-    /// Sends an Ethernet frame, encrypted.
+    /// Sends an Ethernet frame, encrypted unless the network is open.
     pub fn send(&mut self, ethernet: &[u8]) -> Result<(), StationError> {
         self.ask_to_bundle()?;
-        self.transmit(ethernet, true, TID_DATA)
+        self.transmit(ethernet, self.supplicant.is_some(), TID_DATA)
     }
 
     fn transmit(&mut self, ethernet: &[u8], protect: bool, tid: u8) -> Result<(), StationError> {
@@ -1053,8 +1082,8 @@ impl<T: Transport> Station<T> {
         // The chip wants the body aligned to four bytes.
         let alignment = header.len().next_multiple_of(4) - header.len();
         let mut body = [&SNAP, &ethernet[12..]].concat();
-        let len = header.len() + alignment + body.len();
-        if protect && tx::fills_packet(len + ccmp::OVERHEAD) {
+        let overhead = if protect { ccmp::OVERHEAD } else { 0 };
+        if tx::fills_packet(header.len() + alignment + body.len() + overhead) {
             // Padding after the end of the packet inside, which has its own
             // length, as in short Ethernet frames.
             body.extend([0; 4]);
@@ -1165,6 +1194,7 @@ mod tests {
         /// Keep the statuses to itself.
         silent: bool,
         wide: bool,
+        open: bool,
     }
 
     impl FakeAp {
@@ -1188,6 +1218,7 @@ mod tests {
                 kinds: Vec::new(),
                 silent: false,
                 wide: false,
+                open: false,
             }
         }
 
@@ -1261,8 +1292,13 @@ mod tests {
                     let mut want = vec![0x11, 0x04, 10, 0, 0, 4];
                     want.extend(b"test");
                     want.extend([1, 8, 2, 4, 11, 22, 12, 18, 24, 36]);
-                    want.extend([50, 4, 48, 72, 96, 108, 48, 20]);
-                    want.extend(RSN_BODY);
+                    want.extend([50, 4, 48, 72, 96, 108]);
+                    if self.open {
+                        want[0] = 0x01;
+                    } else {
+                        want.extend([48, 20]);
+                        want.extend(RSN_BODY);
+                    }
                     if self.full_offer {
                         want[12..16].copy_from_slice(&[0x82, 0x84, 0x8b, 0x96]);
                         want.extend([45, 26]);
@@ -1273,7 +1309,7 @@ mod tests {
                     assert_eq!(body, want);
                     let status = if self.refuse { 17 } else { 0 };
                     self.management(FC_ASSOC_RESPONSE, &[0x11, 0x04, status, 0, 5, 0xc0]);
-                    if !self.refuse {
+                    if !self.refuse && !self.open {
                         let first = self.auth.first();
                         self.eapol(&first);
                     }
@@ -1302,7 +1338,7 @@ mod tests {
                 frame[header..].to_vec()
             };
             if body[6..8] != ETHERTYPE_EAPOL.to_be_bytes() {
-                assert!(protected);
+                assert_eq!(protected, !self.open);
                 self.got.push([&frame[16..22], &body[6..]].concat());
                 return;
             }
@@ -1400,7 +1436,14 @@ mod tests {
     }
 
     fn join_with(ap: FakeAp, offer: Offer) -> Result<Station<FakeAp>, StationError> {
-        Station::join(Chip::for_tests(ap), STA, network(), MASTER.into(), offer).map_err(|(e, _)| e)
+        Station::join(
+            Chip::for_tests(ap),
+            STA,
+            network(),
+            Some(MASTER.into()),
+            offer,
+        )
+        .map_err(|(e, _)| e)
     }
 
     #[test]
@@ -1532,7 +1575,7 @@ mod tests {
         ap(&mut fake);
         let mut chip = Chip::for_tests(fake);
         chip.channel = Channel::new(6).unwrap().widen(Second::Above).unwrap();
-        let joined = Station::join(chip, STA, wide_network(), MASTER.into(), Offer::FULL);
+        let joined = Station::join(chip, STA, wide_network(), Some(MASTER.into()), Offer::FULL);
         joined.map_err(|(e, _)| e).unwrap()
     }
 
@@ -1812,8 +1855,70 @@ mod tests {
         ));
     }
 
+    fn open_network() -> Beacon {
+        Beacon {
+            security: crate::rx::Security::Open,
+            rsn: None,
+            capabilities: 0x0401,
+            ..wide_network()
+        }
+    }
+
+    #[test]
+    fn open_networks() {
+        let mut ap = FakeAp::new(MASTER);
+        ap.full_offer = true;
+        ap.open = true;
+        let chip = Chip::for_tests(ap);
+        let joined = Station::join(chip, STA, open_network(), None, Offer::FULL);
+        let mut station = joined.map_err(|(e, _)| e).unwrap();
+        for len in 0..=1500 {
+            let sent = [&HOST[..], &STA.0, &[8, 0], &vec![7; len]].concat();
+            station.send(&sent).unwrap();
+            let got = station.chip.transport.got.pop().unwrap();
+            assert_eq!(got[8..][..len], vec![7; len]);
+        }
+
+        let ap = &mut station.chip.transport;
+        let mut plain = |flags: u8, ethertype: [u8; 2], payload: &[u8]| {
+            let mut frame = header([FC_DATA, FROM_DS | flags], STA, AP, Mac(HOST));
+            frame.extend(SNAP);
+            frame.extend(ethertype);
+            frame.extend(payload);
+            ap.transmit(&frame);
+        };
+        // Nothing here is encrypted, and there is no handshake.
+        plain(PROTECTED, [8, 0], b"no key for this");
+        plain(0, ETHERTYPE_EAPOL.to_be_bytes(), &[0; 99]);
+        plain(0, [8, 0], b"hello");
+        let frame = station.receive(soon()).unwrap().unwrap();
+        assert_eq!(frame, [&STA.0, &HOST[..], &[8, 0], b"hello"].concat());
+        assert_eq!(station.receive(soon()).unwrap(), None);
+    }
+
+    /// Somebody uses the name of a known network without its encryption.
+    #[test]
+    fn a_key_is_never_dropped() {
+        let refused = |network: Beacon, key: Option<Key<32>>| {
+            let chip = Chip::for_tests(FakeAp::new(MASTER));
+            let Err((e, chip)) = Station::join(chip, STA, network, key, Offer::FULL) else {
+                panic!("joined");
+            };
+            // Not even a word was said.
+            assert!(chip.transport.wmi.is_empty());
+            matches!(e, StationError::OtherSecurity)
+        };
+        assert!(refused(open_network(), Some(MASTER.into())));
+        assert!(refused(network(), None));
+    }
+
     #[test]
     fn network_checks() {
+        assert!(check(&open_network()).is_ok());
+        // WEP, or the first WPA.
+        let mut n = open_network();
+        n.security = crate::rx::Security::Wep;
+        assert!(check(&n).is_err());
         assert!(check(&network()).is_ok());
         let mut n = network();
         n.rsn = None;

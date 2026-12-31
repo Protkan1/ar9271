@@ -17,9 +17,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy,
-    NSControlStateValueOn, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSSecureTextField,
-    NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication,
+    NSApplicationActivationPolicy, NSControlStateValueOn, NSImage, NSMenu, NSMenuDelegate,
+    NSMenuItem, NSSecureTextField, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_foundation::{
     NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
@@ -27,6 +27,7 @@ use objc2_foundation::{
 
 use zeroize::Zeroizing;
 
+use crate::connect::OPEN_WARNING;
 use crate::control::{self, Nearby, Secret};
 use crate::service::PROGRAM;
 
@@ -45,8 +46,8 @@ const DEMO: bool = option_env!("AR9271_DEMO").is_some();
 enum Job {
     Look,
     Known(Vec<u8>),
-    /// Name and password.
-    New(Vec<u8>, Zeroizing<String>),
+    /// Name and password, if it has one.
+    New(Vec<u8>, Option<Zeroizing<String>>),
     Leave,
 }
 
@@ -114,9 +115,14 @@ define_class!(
             let Some(network) = network else { return };
             let job = if network.known {
                 Job::Known(network.ssid)
+            } else if network.open {
+                if !self.accept_open(&readable(&network.ssid)) {
+                    return;
+                }
+                Job::New(network.ssid, None)
             } else {
                 match self.ask_password(&readable(&network.ssid)) {
-                    Some(password) => Job::New(network.ssid, password),
+                    Some(password) => Job::New(network.ssid, Some(password)),
                     None => return,
                 }
             };
@@ -287,6 +293,14 @@ impl Icon {
         self.alert("ar9271", text).runModal();
     }
 
+    fn accept_open(&self, name: &str) -> bool {
+        let alert = self.alert(&format!("“{name}” şifresiz bir ağ"), OPEN_WARNING);
+        // The first one answers to the Return key.
+        alert.addButtonWithTitle(&NSString::from_str("Vazgeç"));
+        alert.addButtonWithTitle(&NSString::from_str("Yine de bağlan"));
+        alert.runModal() == NSAlertSecondButtonReturn
+    }
+
     fn ask_password(&self, name: &str) -> Option<Zeroizing<String>> {
         loop {
             let alert = self.alert(
@@ -326,6 +340,10 @@ fn headline(state: &str) -> &str {
 }
 
 fn is_joined(state: &str, network: &Nearby) -> bool {
+    if network.open && !network.known {
+        // Perhaps only the name is the same.
+        return false;
+    }
     let rest = state.strip_prefix("BAĞLI: ").unwrap_or_default();
     rest.strip_prefix(readable(&network.ssid).as_str())
         .is_some_and(|rest| rest.starts_with(", adres "))
@@ -338,10 +356,11 @@ fn entry(network: &Nearby) -> String {
         -75.. => "orta",
         _ => "zayıf",
     };
-    let more = match (network.usable, network.known) {
-        (false, _) => ", desteklenmiyor",
-        (true, true) => ", kayıtlı",
-        (true, false) => "",
+    let more = match (network.usable, network.known, network.open) {
+        (false, ..) => ", desteklenmiyor",
+        (true, true, _) => ", kayıtlı",
+        (true, false, true) => ", ŞİFRESİZ",
+        (true, false, false) => "",
     };
     format!("{name}  ({strength}{more})")
 }
@@ -355,7 +374,7 @@ fn work(job: Job) -> News {
         Job::Look => return control::look().map_or_else(News::Problem, News::Networks),
         Job::Known(ssid) => control::join_known(&ssid),
         Job::New(ssid, password) => {
-            let key = wpa::master_key(password.as_bytes(), &ssid);
+            let key = password.map(|p| wpa::master_key(p.as_bytes(), &ssid));
             control::join_new(&Secret { key, ssid })
         }
         Job::Leave => control::leave(),
@@ -429,17 +448,18 @@ pub fn run() -> ExitCode {
 }
 
 fn demo(news: &Sender<News>) {
-    let network = |name: &str, signal_dbm, usable, known| Nearby {
+    let network = |name: &str, signal_dbm, usable, known, open| Nearby {
         signal_dbm,
         channel: 1,
         usable,
         known,
+        open,
         ssid: name.into(),
     };
     let networks = vec![
-        network("Ev", -45, true, true),
-        network("Kafe", -70, true, false),
-        network("Ofis", -82, false, false),
+        network("Ev", -45, true, true, false),
+        network("Kafe", -70, true, false, true),
+        network("Ofis", -82, false, false, false),
     ];
     let _ = news.send(News::Networks(networks));
     // By then the menu is open, and has to follow.
@@ -457,6 +477,7 @@ mod tests {
             channel: 11,
             usable: true,
             known,
+            open: false,
             ssid: ssid.to_vec(),
         }
     }
