@@ -142,8 +142,8 @@ fn tell(answer: Result<String, String>) -> Result<bool, Error> {
     Ok(answer.is_ok())
 }
 
-fn look() -> Result<Vec<Nearby>, String> {
-    println!("Ağlar aranıyor...");
+/// Networks with a name, strongest first.
+pub fn look() -> Result<Vec<Nearby>, String> {
     let mut list: Vec<Nearby> = Vec::new();
     ask(Kind::Scan, &[], |(kind, data)| {
         if kind == Kind::Nearby
@@ -165,6 +165,7 @@ fn show(n: &Nearby) -> String {
 }
 
 pub fn scan() -> Result<bool, Error> {
+    println!("Ağlar aranıyor...");
     let list = match look() {
         Ok(list) => list,
         Err(e) => return tell(Err(e)),
@@ -182,7 +183,22 @@ pub fn scan() -> Result<bool, Error> {
     Ok(!list.is_empty())
 }
 
+/// Joins a network whose key the service has.
+pub fn join_known(ssid: &[u8]) -> Result<String, String> {
+    ask(Kind::Join, ssid, |_| {})
+}
+
+/// Joins a network and has its key kept if that works.
+pub fn join_new(secret: &Secret) -> Result<String, String> {
+    ask(Kind::Network, &secret.to_bytes(), |_| {})
+}
+
+pub fn leave() -> Result<String, String> {
+    ask(Kind::Disconnect, &[], |_| {})
+}
+
 pub fn connect() -> Result<bool, Error> {
+    println!("Ağlar aranıyor...");
     let mut list = match look() {
         Ok(list) => list,
         Err(e) => return tell(Err(e)),
@@ -201,17 +217,16 @@ pub fn connect() -> Result<bool, Error> {
     let network = &list[at];
     let answer = if network.known {
         println!("Bağlanılıyor...");
-        ask(Kind::Join, &network.ssid, |_| {})
+        join_known(&network.ssid)
     } else {
         let Some(key) = ask_key(&network.ssid) else {
             return Ok(false);
         };
         println!("Bağlanılıyor...");
-        let secret = Secret {
+        join_new(&Secret {
             key,
             ssid: network.ssid.clone(),
-        };
-        ask(Kind::Network, &secret.to_bytes(), |_| {})
+        })
     };
     let failed = answer.is_err();
     let done = tell(answer)?;
@@ -222,7 +237,7 @@ pub fn connect() -> Result<bool, Error> {
 }
 
 pub fn disconnect() -> Result<bool, Error> {
-    tell(ask(Kind::Disconnect, &[], |_| {}))
+    tell(leave())
 }
 
 /// What the service is doing, and the names of the known networks.

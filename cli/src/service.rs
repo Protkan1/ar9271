@@ -40,6 +40,9 @@ const PREVIOUS: &str = "/Library/PrivilegedHelperTools/ar9271.previous";
 /// So that the commands work in any folder.
 const LINK: &str = "/usr/local/bin/ar9271";
 const PLIST: &str = "/Library/LaunchDaemons/io.github.ar9271.plist";
+/// The icon in the menu bar, for everybody who logs in.
+const ICON_LABEL: &str = "io.github.ar9271.icon";
+const ICON_PLIST: &str = "/Library/LaunchAgents/io.github.ar9271.icon.plist";
 const LOG: &str = "/Library/Logs/ar9271.log";
 const NETWORKS: &str = "/Library/Application Support/ar9271.networks";
 /// The first version's only network.
@@ -220,7 +223,9 @@ pub fn uninstall_root() -> ExitCode {
     report(require_root().map(|()| {
         stop_service();
         // Each may be missing after an interrupted installation.
-        for file in [PLIST, PROGRAM, PREVIOUS, NETWORKS, OLD_KEY, LOG, SOCKET] {
+        for file in [
+            PLIST, ICON_PLIST, PROGRAM, PREVIOUS, NETWORKS, OLD_KEY, LOG, SOCKET,
+        ] {
             let _ = fs::remove_file(file);
         }
         if fs::read_link(LINK).is_ok_and(|to| to == Path::new(PROGRAM)) {
@@ -244,6 +249,7 @@ fn set_up() -> io::Result<()> {
     }
     write(PROGRAM, 0o755, &program)?;
     write(PLIST, 0o644, plist().as_bytes())?;
+    write(ICON_PLIST, 0o644, icon_plist().as_bytes())?;
     // Only for convenience.
     if fs::symlink_metadata(LINK).is_err()
         && let Some(folder) = Path::new(LINK).parent()
@@ -255,10 +261,27 @@ fn set_up() -> io::Result<()> {
 }
 
 fn start_service() -> io::Result<()> {
-    system(LAUNCHCTL, &["bootstrap", "system", PLIST]).map(drop)
+    system(LAUNCHCTL, &["bootstrap", "system", PLIST])?;
+    // The connection does not depend on it.
+    if let Some(user) = user()
+        && Path::new(ICON_PLIST).exists()
+        && let Err(e) = system(LAUNCHCTL, &["bootstrap", &user, ICON_PLIST])
+    {
+        println!("UYARI: menü çubuğu simgesi oturum yeniden açılınca gelecek ({e})");
+    }
+    Ok(())
+}
+
+/// Where launchd keeps the programs of the user who asked for this.
+fn user() -> Option<String> {
+    let id: u32 = std::env::var("SUDO_UID").ok()?.parse().ok()?;
+    (id != ROOT).then(|| format!("gui/{id}"))
 }
 
 fn stop_service() {
+    if let Some(user) = user() {
+        let _ = system(LAUNCHCTL, &["bootout", &format!("{user}/{ICON_LABEL}")]);
+    }
     let _ = system(LAUNCHCTL, &["bootout", TARGET]);
     let deadline = Instant::now() + CUT_TIMEOUT;
     while system(LAUNCHCTL, &["print", TARGET]).is_ok() && Instant::now() < deadline {
@@ -308,6 +331,31 @@ fn plist() -> String {
     <string>{LOG}</string>
     <key>StandardErrorPath</key>
     <string>{LOG}</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+fn icon_plist() -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{ICON_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{PROGRAM}</string>
+        <string>icon</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>ProcessType</key>
+    <string>Interactive</string>
 </dict>
 </plist>
 "#
