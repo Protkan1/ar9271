@@ -313,3 +313,51 @@ print(text.decode())
     assert!(result.contains("RESULT True True 0"));
     assert!(output("/sbin/ifconfig", &["feth9271"]).contains("does not exist"));
 }
+
+#[test]
+#[ignore = "installs the service on the machine"]
+fn the_service_comes_and_goes() {
+    let program = Path::new(env!("CARGO_BIN_EXE_ar9271"));
+    // A key and a network name.
+    let secret = [&[0xa5; 32][..], b"test network"].concat();
+    let (mut child, mut stream) = bridge::as_root(program, &["install-root"]).unwrap();
+    bridge::write_frame(&mut stream, &secret).unwrap();
+    assert!(child.wait().unwrap().success());
+
+    let processes = || output("/bin/ps", &["-axo", "user,command"]);
+    wait_for("driver", || processes().contains("ar9271 drive"));
+    let list = processes();
+    let ours: Vec<_> = list
+        .lines()
+        .filter(|l| l.contains("Tools/ar9271"))
+        .collect();
+    println!("{ours:#?}");
+    assert!(
+        ours.iter()
+            .any(|l| l.starts_with("root") && l.ends_with("daemon"))
+    );
+    assert!(
+        ours.iter()
+            .any(|l| l.starts_with("nobody") && l.ends_with("drive"))
+    );
+    // There is no adapter here.
+    let log = || output("/bin/cat", &["/Library/Logs/ar9271.log"]);
+    wait_for("log", || log().contains("Adaptör takılı değil"));
+    println!("{}", log());
+    // Not for ordinary users.
+    let key = "/Library/Application Support/ar9271.key";
+    assert!(Path::new(key).exists());
+    let denied = std::fs::read(key).unwrap_err();
+    assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+    println!(
+        "{}",
+        output("/bin/ls", &["-le", "/Library/PrivilegedHelperTools"])
+    );
+
+    let (mut child, _stream) = bridge::as_root(program, &["uninstall-root"]).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(!processes().contains("Tools/ar9271"));
+    assert!(!Path::new("/Library/PrivilegedHelperTools/ar9271").exists());
+    assert!(!Path::new("/Library/LaunchDaemons/io.github.ar9271.plist").exists());
+    assert!(!Path::new(key).exists());
+}

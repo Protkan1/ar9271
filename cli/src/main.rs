@@ -5,6 +5,10 @@ mod connect;
 #[cfg(target_os = "macos")]
 mod helper;
 mod net;
+#[cfg(target_os = "macos")]
+mod online;
+#[cfg(target_os = "macos")]
+mod service;
 mod speed;
 
 use std::collections::BTreeMap;
@@ -20,7 +24,12 @@ use ar9271_core::radio;
 use ar9271_core::rx::{Beacon, Received, Stream};
 use ar9271_core::usb::{Adapter, Error};
 
-const USAGE: &str = "Kullanım: ar9271 <probe|info|scan|connect|test> [-v]";
+#[cfg(target_os = "macos")]
+const USAGE: &str = "Kullanım: ar9271 <probe|info|scan|test|connect> [-v]
+          ar9271 install     açılışta kendiliğinden bağlansın
+          ar9271 uninstall   bunu kaldır";
+#[cfg(not(target_os = "macos"))]
+const USAGE: &str = "Kullanım: ar9271 <probe|info|scan|test> [-v]";
 
 /// Written with `-v`, in the current directory.
 const LOG: &str = "ar9271.log";
@@ -28,10 +37,14 @@ const LOG: &str = "ar9271.log";
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(target_os = "macos")]
-    if let [command, mac] = &args[..]
-        && command == "bridge"
-    {
-        return helper::run(mac);
+    // What this program starts by itself.
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["bridge", mac] => return helper::run(mac),
+        ["daemon"] => return service::daemon(),
+        ["drive"] => return online::drive(),
+        ["install-root"] => return service::install_root(),
+        ["uninstall-root"] => return service::uninstall_root(),
+        _ => {}
     }
     let (command, verbose): (fn() -> Result<bool, Error>, bool) =
         match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
@@ -41,8 +54,14 @@ fn main() -> ExitCode {
             ["info", "-v"] => (info, true),
             ["scan"] => (scan, false),
             ["scan", "-v"] => (scan, true),
-            ["connect"] => (connect::connect, false),
-            ["connect", "-v"] => (connect::connect, true),
+            #[cfg(target_os = "macos")]
+            ["connect"] => (online::connect, false),
+            #[cfg(target_os = "macos")]
+            ["connect", "-v"] => (online::connect, true),
+            #[cfg(target_os = "macos")]
+            ["install"] => (service::install, false),
+            #[cfg(target_os = "macos")]
+            ["uninstall"] => (service::uninstall, false),
             ["test"] => (speed::test, false),
             ["test", "-v"] => (speed::test, true),
             _ => {
@@ -183,7 +202,7 @@ fn start(channel: u8) -> Result<(Chip<Adapter>, Eeprom), Error> {
 }
 
 /// Listens on every channel. Networks come strongest first.
-fn listen(chip: &mut Chip<Adapter>, eeprom: &Eeprom) -> Result<Vec<Heard>, Error> {
+fn listen(chip: &mut Chip<Adapter>, eeprom: &Eeprom, show: bool) -> Result<Vec<Heard>, Error> {
     let mut networks: BTreeMap<[u8; 6], Heard> = BTreeMap::new();
     let mut stream = Stream::default();
     for channel in 1..=13 {
@@ -219,6 +238,9 @@ fn listen(chip: &mut Chip<Adapter>, eeprom: &Eeprom) -> Result<Vec<Heard>, Error
                 break;
             }
         }
+        if !show {
+            continue;
+        }
         let floor = match chip.noise_floor()? {
             Some(dbm) => format!("{dbm} dBm"),
             None => "ölçülüyor".into(),
@@ -233,7 +255,7 @@ fn listen(chip: &mut Chip<Adapter>, eeprom: &Eeprom) -> Result<Vec<Heard>, Error
 /// Stage 2: lists the networks heard.
 fn scan() -> Result<bool, Error> {
     let (mut chip, eeprom) = start(1)?;
-    let list = listen(&mut chip, &eeprom)?;
+    let list = listen(&mut chip, &eeprom, true)?;
     if !list.is_empty() {
         println!("\n{:>9}  {:>5}  {:<10}  Ağ", "Sinyal", "Kanal", "Güvenlik");
     }

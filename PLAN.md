@@ -14,7 +14,7 @@
 ## Güvenlik kapısı
 Sürücü bitip düzgün çalıştıktan sonra, en son yapılacak. **Dördü de tamamlanmadan bu sürücüyle günlük kullanım ve hesap girişi yok.**
 - [ ] Kendi ağında Kali ile port taraması ve Wi-Fi saldırı testleri (KRACK, FragAttacks, sahte çerçeveler)
-- [ ] Yönetici yetkisiyle çalışan kısmın ayrıca incelenmesi; Wi-Fi parolasının macOS Anahtar Zinciri'nde saklanması
+- [ ] Yönetici yetkisiyle çalışan kısmın ayrıca incelenmesi; Wi-Fi anahtarının yetkisiz okunamadığının denetlenmesi (Anahtar Zinciri denendi, dosyadan daha zayıf çıktı)
 - [ ] Başka bir yapay zekâ modelinin bağımsız incelemesi; her bulgu kodda ve testle doğrulanacak
 - [ ] macOS'ta hangi korumaların kapalı olduğunun kontrolü
 

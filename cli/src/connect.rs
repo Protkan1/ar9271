@@ -1,11 +1,7 @@
-//! Joins a network, and gives it to macOS.
+//! Choosing and joining a network.
 
 use std::collections::HashSet;
 use std::io::{Write, stdin, stdout};
-#[cfg(target_os = "macos")]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_os = "macos")]
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use ar9271_core::chip::Chip;
@@ -15,29 +11,9 @@ use ar9271_core::station::{self, Offer, Station, StationError};
 use ar9271_core::usb::{Adapter, Error};
 use ar9271_core::wpa;
 
-#[cfg(target_os = "macos")]
-use crate::bridge::Bridge;
 use crate::{Heard, listen, start};
-#[cfg(target_os = "macos")]
-use limits::*;
 
 const CALIBRATION_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(target_os = "macos")]
-mod limits {
-    use std::time::Duration;
-
-    pub const RETRY_FIRST: Duration = Duration::from_secs(2);
-    pub const RETRY_LAST: Duration = Duration::from_secs(60);
-    /// A connection that lasted this long was a good one.
-    pub const STABLE: Duration = Duration::from_secs(60);
-    /// About ten beacons. The radio is restarted then.
-    pub const SILENCE: Duration = Duration::from_secs(1);
-    /// Frames taken from one side before the other gets its turn.
-    pub const BATCH: usize = 32;
-    pub const BUSY: Duration = Duration::from_millis(200);
-    pub const WAIT_BUSY: Duration = Duration::from_millis(1);
-    pub const WAIT_IDLE: Duration = Duration::from_millis(5);
-}
 
 /// The chosen network and the adapter's own address.
 pub struct Network {
@@ -50,7 +26,7 @@ pub struct Network {
 pub fn pick() -> Result<Option<(Network, [u8; 32])>, Error> {
     println!("Ağlar aranıyor...");
     let (mut chip, eeprom) = start(1)?;
-    let mut list = listen(&mut chip, &eeprom)?;
+    let mut list = listen(&mut chip, &eeprom, true)?;
     // Nobody reads the adapter while the user types, so leave it idle.
     chip.cold_reset()?.reconnect()?;
 
@@ -71,6 +47,21 @@ pub fn pick() -> Result<Option<(Network, [u8; 32])>, Error> {
         },
         master_key,
     )))
+}
+
+/// The strongest usable network of this name.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn find(ssid: &[u8]) -> Result<Option<Network>, Error> {
+    let (mut chip, eeprom) = start(1)?;
+    let list = listen(&mut chip, &eeprom, false)?;
+    chip.cold_reset()?.reconnect()?;
+    let found = list
+        .into_iter()
+        .find(|n| n.beacon.ssid == ssid && station::check(&n.beacon).is_ok());
+    Ok(found.map(|heard| Network {
+        heard,
+        own: eeprom.mac(),
+    }))
 }
 
 /// Joins a network. Failures are already told.
@@ -128,179 +119,6 @@ pub fn finish(chip: Chip<Adapter>) {
     if let Err(e) = chip.cold_reset().and_then(Adapter::reconnect) {
         println!("Adaptör sıfırlanamadı: {e}. Çıkarıp takın.");
     }
-}
-
-/// Set by Ctrl+C, or when the terminal closes.
-#[cfg(target_os = "macos")]
-static STOP: AtomicBool = AtomicBool::new(false);
-
-#[cfg(target_os = "macos")]
-extern "C" fn stop(_: libc::c_int) {
-    STOP.store(true, Ordering::Relaxed);
-}
-
-#[cfg(target_os = "macos")]
-fn stopped() -> bool {
-    STOP.load(Ordering::Relaxed)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn connect() -> Result<bool, Error> {
-    println!("HATA: bu komut yalnızca macOS'ta çalışır");
-    Ok(false)
-}
-
-/// Gives macOS the network, until Ctrl+C.
-#[cfg(target_os = "macos")]
-pub fn connect() -> Result<bool, Error> {
-    // SAFETY: no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
-        println!("HATA: sudo olmadan çalıştırın. Gerektiğinde parolanızı kendisi sorar.");
-        return Ok(false);
-    }
-    let Some((network, key)) = pick()? else {
-        return Ok(false);
-    };
-    println!("\nŞimdi Wi-Fi'ın değil, bu Mac'in parolası sorulacak: ağ arabirimi eklemek için.");
-    let mac = network.own.0;
-    let bridge = std::env::current_exe().and_then(|program| Bridge::start(&program, mac));
-    let mut bridge = match bridge {
-        Ok(Some(bridge)) => bridge,
-        Ok(None) => {
-            println!("HATA: ağ arabirimi açılamadı");
-            return Ok(false);
-        }
-        Err(e) => {
-            println!("HATA: ağ arabirimi açılamadı: {e}");
-            return Ok(false);
-        }
-    };
-    for signal in [libc::SIGINT, libc::SIGHUP, libc::SIGTERM] {
-        let handler: extern "C" fn(libc::c_int) = stop;
-        // SAFETY: the handler only stores to an atomic.
-        unsafe { libc::signal(signal, handler as libc::sighandler_t) };
-    }
-
-    let frequency = radio::frequency(network.heard.channel).unwrap();
-    let mut announced = false;
-    let mut pause = RETRY_FIRST;
-    while !stopped() {
-        match join(&network, key, Offer::FULL, false) {
-            Ok(Some((mut station, eeprom))) => {
-                let result = if announced {
-                    Ok(())
-                } else {
-                    println!("Mac adres istiyor. Durdurmak için Control + C.");
-                    announced = true;
-                    bridge.network_up().map_err(Lost::Bridge)
-                };
-                let started = Instant::now();
-                let result =
-                    result.and_then(|()| serve(&mut station, &mut bridge, &eeprom, frequency));
-                log::info!("{:?} {:?}", station.counters(), station.tx_counters());
-                if matches!(result, Err(Lost::Network(_)))
-                    && let Err(e) = station.log_state()
-                {
-                    log::error!("no state: {e}");
-                }
-                finish(station.leave());
-                if started.elapsed() > STABLE {
-                    pause = RETRY_FIRST;
-                }
-                match result {
-                    Ok(()) => break,
-                    Err(Lost::Bridge(e)) => {
-                        println!("HATA: ağ arabirimi kapandı: {e}");
-                        return Ok(false);
-                    }
-                    Err(Lost::Network(e)) => {
-                        log::error!("connection lost: {e}");
-                        println!("Bağlantı koptu: {}", explain(&e));
-                    }
-                }
-            }
-            // Without a first success, trying again would not help.
-            Ok(None) if !announced => return Ok(false),
-            Ok(None) => {}
-            Err(e) if !announced => return Err(e),
-            Err(e) => {
-                log::error!("{e}");
-                println!("HATA: {e}");
-            }
-        }
-        if stopped() {
-            break;
-        }
-        println!("{} saniye sonra yeniden denenecek.", pause.as_secs());
-        let until = Instant::now() + pause;
-        while Instant::now() < until && !stopped() {
-            sleep(Duration::from_millis(100));
-        }
-        pause = (pause * 2).min(RETRY_LAST);
-    }
-    println!("\nKapatılıyor, Mac kendi kartına dönüyor.");
-    Ok(true)
-}
-
-#[cfg(target_os = "macos")]
-enum Lost {
-    Network(StationError),
-    Bridge(std::io::Error),
-}
-
-/// Moves frames both ways until Ctrl+C or a failure.
-#[cfg(target_os = "macos")]
-fn serve(
-    station: &mut Station<Adapter>,
-    bridge: &mut Bridge,
-    eeprom: &Eeprom,
-    frequency: u32,
-) -> Result<(), Lost> {
-    let mut last_frame = Instant::now();
-    let mut last_restart = Instant::now();
-    while !stopped() {
-        if station.silence() > SILENCE && last_restart.elapsed() > SILENCE {
-            println!(
-                "Modem {} ms duyulmadı, telsiz yeniden başlatılıyor.",
-                station.silence().as_millis()
-            );
-            station
-                .restart_radio(eeprom, frequency)
-                .map_err(Lost::Network)?;
-            last_restart = Instant::now();
-        }
-        for _ in 0..BATCH {
-            // Listening goes on while earlier frames are on their way.
-            if !station.has_room().map_err(Lost::Network)? {
-                break;
-            }
-            let Some(frame) = bridge.next().map_err(Lost::Bridge)? else {
-                break;
-            };
-            // Only the driver itself talks to the access point about keys.
-            if frame[12..14] != wpa::ETHERTYPE_EAPOL.to_be_bytes() {
-                station.send(&frame).map_err(Lost::Network)?;
-            }
-            last_frame = Instant::now();
-        }
-        // Frames from macOS wait this long at most.
-        let now = Instant::now();
-        let wait = if now - last_frame < BUSY {
-            WAIT_BUSY
-        } else {
-            WAIT_IDLE
-        };
-        let mut until = now + wait;
-        for _ in 0..BATCH {
-            let Some(frame) = station.receive(until).map_err(Lost::Network)? else {
-                break;
-            };
-            bridge.send(&frame).map_err(Lost::Bridge)?;
-            last_frame = Instant::now();
-            until = last_frame;
-        }
-    }
-    Ok(())
 }
 
 fn choose(list: Vec<Heard>) -> Option<Heard> {
