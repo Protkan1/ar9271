@@ -64,7 +64,7 @@ struct Entry {
     last: bool,
 }
 
-fn entries(new: Option<Version>) -> Vec<Entry> {
+fn entries(new: Option<Version>, unknown: bool) -> Vec<Entry> {
     let mut list = Vec::new();
     let mut add = |text: &str, action: Action, last: bool| {
         list.push(Entry {
@@ -94,6 +94,10 @@ fn entries(new: Option<Version>) -> Vec<Entry> {
     if let Some(version) = new {
         add(&format!("GÜNCELLE: {version} hazır"), update::run, true);
     }
+    if unknown {
+        // Showing the menu again does it.
+        add("Güncellemeyi yeniden denetle", again, false);
+    }
     if installed && service::has_previous() {
         add("Önceki sürüme dön", service::rollback, true);
     }
@@ -101,6 +105,11 @@ fn entries(new: Option<Version>) -> Vec<Entry> {
         add("Programı kaldır", uninstall, true);
     }
     list
+}
+
+fn again() -> Result<bool, Error> {
+    println!("Durum ve güncelleme yeniden denetlenecek.");
+    Ok(true)
 }
 
 fn uninstall() -> Result<bool, Error> {
@@ -126,7 +135,7 @@ fn draw(updates: &mut Updates) -> Vec<Entry> {
         None => (None, "denetleniyor".into()),
         Some(Ok(None)) => (None, "en yeni sürüm bu".into()),
         Some(Ok(Some(v))) => (Some(*v), format!("{YELLOW}{v} hazır{PLAIN}")),
-        Some(Err(_)) => (None, "denetlenemedi".into()),
+        Some(Err(_)) => (None, "denetlenemedi, internet yok mu?".into()),
     };
     let (state, known) = if service::installed() {
         let (state, known) = control::summary();
@@ -149,7 +158,8 @@ fn draw(updates: &mut Updates) -> Vec<Entry> {
         println!("{CYAN}{art}{PLAIN}  {fact}");
     }
     println!();
-    let list = entries(new);
+    let unknown = matches!(updates.result, Some(Err(_)) | None);
+    let list = entries(new, unknown);
     for (i, entry) in list.iter().enumerate() {
         println!("  {BOLD}{}{PLAIN}  {}", i + 1, entry.text);
     }

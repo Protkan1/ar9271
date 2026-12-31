@@ -29,6 +29,9 @@ const IFCONFIG: &str = "/sbin/ifconfig";
 const IPCONFIG: &str = "/usr/sbin/ipconfig";
 const NETWORKSETUP: &str = "/usr/sbin/networksetup";
 const SCUTIL: &str = "/usr/sbin/scutil";
+/// The interface may be switched off while waiting, so start over then.
+const ADDRESS_ATTEMPT: Duration = Duration::from_secs(12);
+const RETRY: Duration = Duration::from_secs(2);
 const ADDRESS_TIMEOUT: Duration = Duration::from_secs(30);
 const WATCH_INTERVAL: Duration = Duration::from_secs(5);
 /// Looks in a row that find another network in use.
@@ -373,9 +376,7 @@ impl Configuration {
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = cancelled.clone();
         let thread = thread::spawn(move || {
-            if let Err(e) = configure(&flag) {
-                println!("HATA: macOS ağ ayarı: {e}");
-            }
+            configure(&flag);
         });
         Configuration {
             cancelled,
@@ -394,56 +395,71 @@ impl Drop for Configuration {
     }
 }
 
-fn configure(cancelled: &AtomicBool) -> io::Result<()> {
-    let cancelled = || cancelled.load(Ordering::Relaxed);
+/// Keeps macOS on our interface until it is cancelled. Nobody would start it
+/// again, so it never gives up.
+fn configure(cancelled: &AtomicBool) {
     let mut announced = false;
-    while !cancelled() {
-        // While it starts, macOS switches interfaces off again that came
-        // early.
-        for name in [HOST, DRIVER] {
-            system(IFCONFIG, &[name, "up"])?;
+    let mut told = String::new();
+    let mut waiting = Instant::now();
+    while !cancelled.load(Ordering::Relaxed) {
+        match configure_once(cancelled, &mut announced) {
+            Ok(true) => {
+                told.clear();
+                waiting = Instant::now();
+            }
+            Ok(false) if waiting.elapsed() >= ADDRESS_TIMEOUT && told.is_empty() => {
+                told = "Modem hâlâ adres vermedi, denemeye devam ediliyor.".into();
+                println!("{told}");
+            }
+            Ok(false) => {}
+            Err(e) => {
+                let problem = format!("HATA: macOS ağ ayarı: {e}, yeniden denenecek.");
+                if problem != told {
+                    println!("{problem}");
+                    told = problem;
+                }
+                thread::park_timeout(RETRY);
+            }
         }
-        system(IPCONFIG, &["set", HOST, "DHCP"])?;
-        let Some((service, address)) = wait_for_address(&cancelled)? else {
-            return Ok(());
-        };
-        let preference = Preference::new(&service)?;
-        if !announced {
-            println!("İNTERNET HAZIR: Safari ve diğer uygulamalar artık bu adaptörü kullanıyor.");
-            println!("  Arabirim {HOST}, adres {address}");
-            announced = true;
-        }
-        // macOS may set its networks up again, as it does while it starts.
-        let mut misses = 0;
-        while misses < MISSES && !cancelled() {
-            thread::park_timeout(WATCH_INTERVAL);
-            misses = if is_primary()? { 0 } else { misses + 1 };
-        }
-        if !cancelled() {
-            println!(
-                "macOS bu ağı bıraktı ({}), yeniden ayarlanıyor.",
-                state(&service)?
-            );
-        }
-        drop(preference);
     }
-    Ok(())
 }
 
-/// The network service and its address, or `None` if it was cancelled.
-fn wait_for_address(cancelled: &impl Fn() -> bool) -> io::Result<Option<(String, String)>> {
-    let mut deadline = Some(Instant::now() + ADDRESS_TIMEOUT);
-    while !cancelled() {
+/// Gets an address and watches over it. `false` if none came in time.
+fn configure_once(cancelled: &AtomicBool, announced: &mut bool) -> io::Result<bool> {
+    let cancelled = || cancelled.load(Ordering::Relaxed);
+    // While it starts, and perhaps later, macOS switches interfaces off that
+    // it did not set up itself.
+    for name in [HOST, DRIVER] {
+        system(IFCONFIG, &[name, "up"])?;
+    }
+    system(IPCONFIG, &["set", HOST, "DHCP"])?;
+    let deadline = Instant::now() + ADDRESS_ATTEMPT;
+    let (service, address) = loop {
         if let Some(found) = service()? {
-            return Ok(Some(found));
+            break found;
         }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            println!("Modem hâlâ adres vermedi, beklemeye devam ediliyor.");
-            deadline = None;
+        if cancelled() || Instant::now() >= deadline {
+            return Ok(false);
         }
         thread::park_timeout(ADDRESS_POLL);
+    };
+    let _preference = Preference::new(&service)?;
+    if !*announced {
+        println!("İNTERNET HAZIR: Safari ve diğer uygulamalar artık bu adaptörü kullanıyor.");
+        println!("  Arabirim {HOST}, adres {address}");
+        *announced = true;
     }
-    Ok(None)
+    // macOS may set its networks up again, as it does while it starts.
+    let mut misses = 0;
+    while misses < MISSES && !cancelled() {
+        thread::park_timeout(WATCH_INTERVAL);
+        misses = if is_primary()? { 0 } else { misses + 1 };
+    }
+    if !cancelled() {
+        let left = state(&service)?;
+        println!("macOS bu ağı bıraktı ({left}), yeniden ayarlanıyor.");
+    }
+    Ok(true)
 }
 
 /// Whether macOS sends its traffic through our interface.
