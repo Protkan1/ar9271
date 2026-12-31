@@ -270,13 +270,14 @@ fn configure() -> Option<Child> {
 
 fn try_configure() -> io::Result<(String, Child)> {
     system(IPCONFIG, &["set", HOST, "DHCP"])?;
-    let deadline = Instant::now() + ADDRESS_TIMEOUT;
+    let mut deadline = Some(Instant::now() + ADDRESS_TIMEOUT);
     let (service, address) = loop {
         if let Some(found) = service()? {
             break found;
         }
-        if Instant::now() >= deadline {
-            return Err(io::Error::other("modem adres vermedi"));
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            println!("Modem hâlâ adres vermedi, beklemeye devam ediliyor.");
+            deadline = None;
         }
         sleep(ADDRESS_POLL);
     };
