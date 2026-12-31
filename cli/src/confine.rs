@@ -17,6 +17,7 @@ const PROFILE: &CStr = c"(version 1)
 (deny network*)
 (deny process-fork)
 (deny process-exec*)
+(deny signal (target others))
 (deny file-write*)
 (deny file-read* (subpath \"/Users\") (subpath \"/Volumes\")
     (subpath \"/private/tmp\") (subpath \"/private/var/folders\"))
@@ -53,6 +54,11 @@ pub fn check() -> ExitCode {
             ("users", fs::read_dir("/Users").is_ok()),
             ("write", fs::write(file, "x").is_ok()),
             ("network", TcpListener::bind("127.0.0.1:0").is_ok()),
+            (
+                "signal",
+                // SAFETY: signal 0 only asks whether it would be allowed.
+                unsafe { libc::kill(libc::getppid(), 0) } == 0,
+            ),
             ("program", Command::new("/usr/bin/true").status().is_ok()),
         ]
     };
