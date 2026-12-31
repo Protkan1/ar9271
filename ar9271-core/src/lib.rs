@@ -8,6 +8,7 @@ pub mod htc;
 pub mod power;
 pub mod radio;
 mod regs;
+mod reorder;
 pub mod rx;
 pub mod station;
 mod tables;

@@ -8,6 +8,7 @@ use crate::ccmp::{self, CcmpError, RxKey, TxKey};
 use crate::chip::{Chip, Transport};
 use crate::eeprom::Mac;
 use crate::regs::AR_D_GBL_IFS_SLOT;
+use crate::reorder::Reorder;
 use crate::rx::{Beacon, Received, Stream};
 use crate::tx::TxCounters;
 use crate::usb::Error;
@@ -26,6 +27,7 @@ const FC_ASSOC_REQUEST: u8 = 0x00;
 const FC_ASSOC_RESPONSE: u8 = 0x10;
 const FC_BEACON: u8 = 0x80;
 const FC_DISASSOC: u8 = 0xa0;
+const FC_BLOCK_ACK_REQUEST: u8 = 0x84;
 const FC_AUTH: u8 = 0xb0;
 const FC_DEAUTH: u8 = 0xc0;
 const FC_DATA: u8 = 0x08;
@@ -50,16 +52,25 @@ const FC_ACTION: u8 = 0xd0;
 const BLOCK_ACK: u8 = 3;
 const ADDBA_REQUEST: u8 = 0;
 const ADDBA_RESPONSE: u8 = 1;
+const DELBA: u8 = 2;
 const STATUS_DECLINED: u16 = 37;
+/// Block acknowledgement at once rather than later; the only kind in use.
+const IMMEDIATE: u16 = 0x0002;
+const DELBA_FROM_SENDER: u16 = 0x0800;
+const TIDS: usize = 8;
 
 /// WMM information element, version 1, no power saving.
 const MULTIMEDIA: [u8; 7] = [0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00];
-/// 802.11n capabilities: 20 MHz, no power saving, MCS 0 to 7.
+/// 802.11n capabilities, as Linux describes this chip, but for 20 MHz only:
+/// no power saving, short guard interval, one space-time coded stream,
+/// bundles of up to 64 KB, MCS 0 to 7.
 const HIGH_THROUGHPUT: [u8; 26] = {
     let mut b = [0; 26];
-    b[0] = 0x0c;
+    b[0] = 0x2c;
+    b[1] = 0x01;
     b[2] = 0x1b;
     b[3] = 0xff;
+    b[15] = 0x01;
     b
 };
 
@@ -148,8 +159,17 @@ pub struct Offer {
     pub basic_rates: bool,
     /// Wi-Fi Multimedia, which 802.11n builds on.
     pub multimedia: bool,
-    /// 802.11n, one stream of 20 MHz.
+    /// 802.11n, one stream of 20 MHz, with frames in bundles. Some access
+    /// points send single frames at 1 or 6 Mbps, whatever the signal.
     pub high_throughput: bool,
+}
+
+impl Offer {
+    pub const FULL: Offer = Offer {
+        basic_rates: true,
+        multimedia: true,
+        high_throughput: true,
+    };
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -172,6 +192,8 @@ pub struct Station<T> {
     tx_key: Option<TxKey>,
     rx_key: Option<RxKey>,
     group_keys: [Option<RxKey>; 4],
+    /// Block acknowledgement sessions, by TID.
+    sessions: [Option<Reorder>; TIDS],
     last_beacon: Instant,
     inbox: VecDeque<Vec<u8>>,
     counters: Counters,
@@ -241,6 +263,7 @@ impl<T: Transport> Station<T> {
             tx_key: None,
             rx_key: None,
             group_keys: [const { None }; 4],
+            sessions: [const { None }; TIDS],
             last_beacon: Instant::now(),
             inbox: VecDeque::new(),
             counters: Counters::default(),
@@ -428,6 +451,11 @@ impl<T: Transport> Station<T> {
                 }
             }
         }
+        let now = Instant::now();
+        for tid in 0..TIDS {
+            let frames = self.sessions[tid].as_mut().map(|s| s.expire(now));
+            self.release(frames.unwrap_or_default())?;
+        }
         if self.last_beacon.elapsed() > BEACON_TIMEOUT {
             return Err(StationError::BeaconsLost);
         }
@@ -457,13 +485,17 @@ impl<T: Transport> Station<T> {
         rx: Received,
         wanted: Option<u8>,
     ) -> Result<Option<Vec<u8>>, StationError> {
-        let mut frame = rx.frame;
+        let frame = rx.frame;
+        if frame.first() == Some(&FC_BLOCK_ACK_REQUEST) {
+            self.block_ack_request(&frame)?;
+            return Ok(None);
+        }
         if frame.len() < MANAGEMENT_HEADER || frame[10..16] != self.network.bssid.0 {
             return Ok(None);
         }
         let kind = frame[0];
         if kind & TYPE_MASK == FC_DATA {
-            self.data(&mut frame)?;
+            self.order(frame)?;
             return Ok(None);
         }
         if kind == FC_BEACON {
@@ -479,12 +511,7 @@ impl<T: Transport> Station<T> {
         let body = &frame[MANAGEMENT_HEADER..];
         match kind {
             FC_ACTION if to_us => {
-                if let [BLOCK_ACK, ADDBA_REQUEST, token, p0, p1, t0, t1, ..] = *body {
-                    // Frames in bundles would need reordering.
-                    let [s0, s1] = STATUS_DECLINED.to_le_bytes();
-                    let reply = [BLOCK_ACK, ADDBA_RESPONSE, token, s0, s1, p0, p1, t0, t1];
-                    self.send_management(FC_ACTION, &reply)?;
-                }
+                self.block_ack_action(body)?;
                 Ok(None)
             }
             FC_DEAUTH | FC_DISASSOC if to_us || frame[4] & 1 != 0 => {
@@ -495,6 +522,89 @@ impl<T: Transport> Station<T> {
             _ if to_us && Some(kind) == wanted => Ok(Some(body.to_vec())),
             _ => Ok(None),
         }
+    }
+
+    /// Opens and closes block acknowledgement sessions.
+    fn block_ack_action(&mut self, body: &[u8]) -> Result<(), StationError> {
+        match *body {
+            [BLOCK_ACK, ADDBA_REQUEST, token, p0, p1, t0, t1, s0, s1, ..] => {
+                let wanted = u16::from_le_bytes([p0, p1]);
+                let start = u16::from_le_bytes([s0, s1]) >> 4;
+                let tid = usize::from(wanted >> 2 & 0x0f);
+                let accept = self.offer.high_throughput && wanted & IMMEDIATE != 0 && tid < TIDS;
+                let (status, parameters) = if accept {
+                    self.close(tid)?;
+                    let session = Reorder::new(start, wanted >> 6);
+                    // Without A-MSDUs inside, like Linux.
+                    let parameters = IMMEDIATE | (tid as u16) << 2 | session.window() << 6;
+                    log::info!("bundles for TID {tid}, window {}", session.window());
+                    self.sessions[tid] = Some(session);
+                    (0, parameters)
+                } else {
+                    (STATUS_DECLINED, wanted)
+                };
+                let [s0, s1] = status.to_le_bytes();
+                let [p0, p1] = parameters.to_le_bytes();
+                let reply = [BLOCK_ACK, ADDBA_RESPONSE, token, s0, s1, p0, p1, t0, t1];
+                self.send_management(FC_ACTION, &reply)?;
+            }
+            [BLOCK_ACK, DELBA, p0, p1, ..] => {
+                let parameters = u16::from_le_bytes([p0, p1]);
+                let tid = usize::from(parameters >> 12);
+                if parameters & DELBA_FROM_SENDER != 0 && tid < TIDS {
+                    self.close(tid)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn close(&mut self, tid: usize) -> Result<(), StationError> {
+        let frames = self.sessions[tid].take().map(Reorder::finish);
+        self.release(frames.unwrap_or_default())
+    }
+
+    /// The access point gives up on frames before the given one.
+    fn block_ack_request(&mut self, frame: &[u8]) -> Result<(), StationError> {
+        const MULTIPLE_TIDS: u16 = 0x0002;
+        if frame.len() < 20 || frame[4..10] != self.own.0 || frame[10..16] != self.network.bssid.0 {
+            return Ok(());
+        }
+        let control = u16::from_le_bytes([frame[16], frame[17]]);
+        let start = u16::from_le_bytes([frame[18], frame[19]]) >> 4;
+        if control & MULTIPLE_TIDS != 0 {
+            return Ok(());
+        }
+        let session = self.sessions.get_mut(usize::from(control >> 12));
+        let frames = session.and_then(Option::as_mut).map(|s| s.move_to(start));
+        self.release(frames.unwrap_or_default())
+    }
+
+    /// Puts frames of a block acknowledgement session in order first.
+    fn order(&mut self, frame: Vec<u8>) -> Result<(), StationError> {
+        let single = frame[0] & (QOS | NO_DATA) != QOS
+            || frame[1] & (TO_DS | FROM_DS) != FROM_DS
+            || frame[4..10] != self.own.0;
+        let session = match frame.get(MANAGEMENT_HEADER) {
+            Some(control) if !single => self.sessions.get_mut(usize::from(control & 0x0f)),
+            _ => None,
+        };
+        match session {
+            Some(Some(session)) => {
+                let sequence = u16::from_le_bytes([frame[22], frame[23]]) >> 4;
+                let frames = session.push(sequence, frame, Instant::now());
+                self.release(frames)
+            }
+            _ => self.release(vec![frame]),
+        }
+    }
+
+    fn release(&mut self, frames: Vec<Vec<u8>>) -> Result<(), StationError> {
+        for mut frame in frames {
+            self.data(&mut frame)?;
+        }
+        Ok(())
     }
 
     fn data(&mut self, frame: &mut Vec<u8>) -> Result<(), StationError> {
@@ -995,9 +1105,6 @@ mod tests {
         let mut station = join_with(ap, offer).unwrap();
         let ap = &mut station.chip.transport;
 
-        // A request for block acknowledgement is declined.
-        ap.management(FC_ACTION, &[3, 0, 9, 2, 0x10, 0, 0, 0, 0]);
-
         let part = |to: [u8; 6], data: &[u8]| {
             let mut p = [&to[..], &HOST].concat();
             p.extend(((SNAP.len() + 2 + data.len()) as u16).to_be_bytes());
@@ -1027,10 +1134,74 @@ mod tests {
             assert_eq!(got, [&STA.0, &HOST[..], &[0x08, 0x00], data].concat());
         }
         assert_eq!(station.receive(soon()).unwrap(), None);
+    }
+
+    #[test]
+    fn bundles_are_put_in_order() {
+        let mut ap = FakeAp::new(MASTER);
+        ap.full_offer = true;
+        let mut station = join_with(ap, Offer::FULL).unwrap();
+        let ap = &mut station.chip.transport;
+        // Window of 64 for TID 0 from sequence number 4095, as recorded.
+        ap.management(FC_ACTION, &[3, 0, 1, 3, 0x10, 0, 0, 0xf0, 0xff]);
+        // TIDs from 8 on do not exist here.
+        ap.management(FC_ACTION, &[3, 0, 2, 0x23, 0x10, 0, 0, 0, 0]);
+        assert_eq!(station.receive(soon()).unwrap(), None);
+        let ap = &mut station.chip.transport;
         assert_eq!(
-            station.chip.transport.actions,
-            [[3, 1, 9, 37, 0, 2, 0x10, 0, 0]]
+            ap.actions,
+            [
+                [3, 1, 1, 0, 0, 2, 0x10, 0, 0],
+                [3, 1, 2, 37, 0, 0x23, 0x10, 0, 0]
+            ]
         );
+
+        let mut frames: Vec<Vec<u8>> = (0u16..8)
+            .map(|n| {
+                let mut header = header([FC_DATA | QOS, FROM_DS], STA, AP, Mac(HOST));
+                header[22..].copy_from_slice(&(((4095 + n) % 4096) << 4).to_le_bytes());
+                header.extend([0, 0]);
+                let body = [&SNAP[..], &[0x08, 0x00, n as u8]].concat();
+                ap.keys.as_mut().unwrap().0.protect(&header, &body).unwrap()
+            })
+            .collect();
+        // Number 3 comes last, 5 never, and 1 twice.
+        for n in [1, 2, 0, 1, 4, 6, 7, 3] {
+            ap.transmit(&frames[n]);
+        }
+        let mut got = Vec::new();
+        while let Some(frame) = station.receive(soon()).unwrap() {
+            got.push(frame[14]);
+        }
+        assert_eq!(got, [0, 1, 2, 3, 4, 6, 7]);
+        assert_eq!(station.counters().replayed, 0);
+
+        // Too late, and a request that closes the session.
+        let ap = &mut station.chip.transport;
+        ap.transmit(&frames.remove(5));
+        ap.management(FC_ACTION, &[3, 2, 0, 0x08, 1, 0]);
+        ap.deliver(false, b"after");
+        let frame = station.receive(soon()).unwrap().unwrap();
+        assert_eq!(frame[14..], *b"after");
+        assert!(station.sessions[0].is_none());
+
+        // The access point can also say that it gave up.
+        let ap = &mut station.chip.transport;
+        ap.management(FC_ACTION, &[3, 0, 3, 3, 0x10, 0, 0, 0, 0]);
+        let mut header = header([FC_DATA | QOS, FROM_DS], STA, AP, Mac(HOST));
+        header[22..].copy_from_slice(&(2u16 << 4).to_le_bytes());
+        header.extend([0, 0]);
+        let body = [&SNAP[..], &[0x08, 0x00, 9]].concat();
+        let frame = ap.keys.as_mut().unwrap().0.protect(&header, &body).unwrap();
+        ap.transmit(&frame);
+        let mut request = vec![FC_BLOCK_ACK_REQUEST, 0, 0, 0];
+        request.extend(STA.0);
+        request.extend(AP.0);
+        request.extend([4, 0]);
+        request.extend((2u16 << 4).to_le_bytes());
+        ap.transmit(&request);
+        let soon = Instant::now() + Duration::from_millis(60);
+        assert_eq!(station.receive(soon).unwrap().unwrap()[14], 9);
     }
 
     fn soon() -> Instant {
@@ -1101,6 +1272,49 @@ mod tests {
         assert!(station.receive(soon()).unwrap().is_some());
         assert_eq!(station.receive(soon()).unwrap(), None);
         assert_eq!(station.counters().replayed, 1);
+    }
+
+    /// Whatever anyone sends in the access point's name, nothing gets
+    /// through without the key, and nothing breaks.
+    #[test]
+    fn random_frames_are_harmless() {
+        let mut ap = FakeAp::new(MASTER);
+        ap.full_offer = true;
+        let mut station = join_with(ap, Offer::FULL).unwrap();
+        let mut state = 0x9271u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..300 {
+            for _ in 0..200 {
+                let kind = [FC_ACTION, FC_DATA | QOS, FC_DATA, FC_BLOCK_ACK_REQUEST];
+                let kind = kind[random() as usize % 4];
+                let flags = FROM_DS | [0, PROTECTED, RETRY, MORE_FRAGMENTS][random() as usize % 4];
+                let mut frame = header([kind, flags], STA, AP, Mac(HOST));
+                frame[22..].copy_from_slice(&(random() as u16 & 0xfff0).to_le_bytes());
+                if kind == FC_ACTION {
+                    frame.extend([BLOCK_ACK, random() as u8 % 3]);
+                }
+                let len = random() as usize % 60;
+                frame.extend((0..len).map(|_| random() as u8));
+                if kind == FC_BLOCK_ACK_REQUEST {
+                    frame.truncate(16 + random() as usize % 9);
+                }
+                if kind & 0x8c == 0x88 && frame.len() < 26 {
+                    continue;
+                }
+                station.chip.transport.transmit(&frame);
+            }
+            while !station.chip.transport.air.is_empty() {
+                station.step(Instant::now(), None).unwrap();
+            }
+        }
+        assert_eq!(station.receive(soon()).unwrap(), None);
+        assert!(station.sessions.iter().any(Option::is_some));
+        assert_eq!(station.counters().received, 0);
     }
 
     #[test]

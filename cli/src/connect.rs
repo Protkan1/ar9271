@@ -23,7 +23,7 @@ pub fn connect() -> Result<bool, Error> {
     let Some((network, key)) = pick()? else {
         return Ok(false);
     };
-    let Some((station, mac)) = join(&network, key, Offer::default(), false)? else {
+    let Some((station, mac)) = join(&network, key, Offer::FULL, false)? else {
         return Ok(false);
     };
     println!("10 dakika bekleniyor.");

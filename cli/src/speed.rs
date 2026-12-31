@@ -14,7 +14,7 @@ const PINGS: u16 = 100;
 const PING_INTERVAL: Duration = Duration::from_millis(100);
 const INTERNET: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
 const DOWNLOAD_TIME: Duration = Duration::from_secs(10);
-const GOAL_MBPS: f64 = 5.0;
+const GOAL_MBPS: f64 = 10.0;
 /// A public test file that is served without TLS.
 const FILE: (&str, &str) = ("cachefly.cachefly.net", "/100mb.test");
 
@@ -30,27 +30,16 @@ impl Link for Station<Adapter> {
     }
 }
 
-/// Ways to introduce ourselves, from the least to the most. The access point
-/// picks its rate by this.
-const VARIANTS: [(&str, Offer, bool); 5] = [
-    ("A: şimdiki", offer(false, false, false), false),
-    (
-        "B: zorunlu hızlar işaretli",
-        offer(true, false, false),
-        false,
-    ),
-    ("C: B + WMM", offer(true, true, false), false),
-    ("D: C + 802.11n", offer(true, true, true), false),
-    ("E: D + alıcı kalibrasyonu", offer(true, true, true), true),
+/// Frames in bundles, and one by one for comparison.
+const VARIANTS: [(&str, Offer); 2] = [
+    ("Yeni: toplu gönderim", Offer::FULL),
+    ("Eski: tek tek", SINGLE),
 ];
-
-const fn offer(basic_rates: bool, multimedia: bool, high_throughput: bool) -> Offer {
-    Offer {
-        basic_rates,
-        multimedia,
-        high_throughput,
-    }
-}
+const SINGLE: Offer = Offer {
+    basic_rates: false,
+    multimedia: false,
+    high_throughput: false,
+};
 
 pub fn test() -> Result<bool, Error> {
     let Some((network, key)) = pick()? else {
@@ -58,10 +47,10 @@ pub fn test() -> Result<bool, Error> {
     };
     let mut lease = None;
     let mut results = Vec::new();
-    for (name, offer, calibrated) in VARIANTS {
+    for (name, offer) in VARIANTS {
         println!("\n--- {name}");
         log::info!("variant {name}");
-        let Some((station, mac)) = join(&network, key, offer, calibrated)? else {
+        let Some((station, mac)) = join(&network, key, offer, false)? else {
             results.push((name, 0.0, false));
             continue;
         };

@@ -10,7 +10,10 @@
   - Asıl neden: modem bize yalnızca 1 Mbps ile yolluyor (543 sağlam, 1 bozuk; daha hızlısını denemiyor bile).
   - Alıcı sağlam: ağdaki başka karelerden 24 Mbps ile gelen 67'nin 67'si temiz (IQ kalibrasyonu yapılmadan).
   - IQ kalibrasyonu eklendi (hesap OpenBSD'nin C fonksiyonuyla aynı), hızı düzeltmedi. Sonrasında 24 Mbps'de 61 karenin 14'ü bozuktu; kalibrasyondan mı, bilinmiyor. Şimdilik kapalı.
-  - Şimdiki şüphe: ilişkilendirme isteği eksik. `ar9271 test` beş tanıtım biçimini sırayla deniyor: şimdiki, zorunlu hızlar işaretli, WMM, 802.11n, 802.11n + kalibrasyon. A-MSDU açılıyor, A-MPDU (blok onay) isteği reddediliyor.
+  - **Neden bulundu (31.12.2026):** aynı adaptör aynı modemde Linux'la 57 Mbps veriyor. `tools/kayit.sh` ile Linux'un USB trafiği kaydedildi: modem tekil çerçeveleri 1 ya da 6 Mbps ile yolluyor, hızlı olanların hepsi toplu gönderim (A-MPDU). Bu sürücü toplu gönderim teklifini (ADDBA) reddediyordu.
+  - Toplu gönderim artık kabul ediliyor, sırası karışan çerçeveler `reorder.rs` ile diziliyor. Donanımda henüz denenmedi.
+  - Başka bir erişim noktasında (tekil çerçeveleri de hızlı yollayan) eski haliyle 9,1-13,0 Mbps, %0 ping kaybı.
+  - Sonraya kalan: 40 MHz, gönderirken toplu gönderim.
 - Aşama 4 yığını Linux'un ağ yığınına karşı sanal ağ kartıyla denendi: DHCP, ping, DNS, HTTP; %0, %1 ve %5 paket kaybıyla.
 - `-v` günlüğü artık ekrana değil, bulunulan klasördeki `ar9271.log` dosyasına yazıyor.
 
