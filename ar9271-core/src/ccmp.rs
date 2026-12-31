@@ -120,8 +120,9 @@ pub struct RxKey {
     key: [u8; KEY_LEN],
     /// Highest packet number accepted, per TID.
     last: [u64; 16],
+    first: u64,
     highest: u64,
-    lost: u64,
+    opened: u64,
 }
 
 impl RxKey {
@@ -130,14 +131,16 @@ impl RxKey {
         RxKey {
             key,
             last: [sequence; 16],
+            first: sequence,
             highest: sequence,
-            lost: 0,
+            opened: 0,
         }
     }
 
-    /// Packet numbers skipped so far: frames that were sent and never came.
+    /// Frames that were sent and have not come. Those of another TID may
+    /// still come late.
     pub fn lost(&self) -> u64 {
-        self.lost
+        (self.highest - self.first).saturating_sub(self.opened)
     }
 
     pub fn same_key(&self, key: &[u8; KEY_LEN]) -> bool {
@@ -168,10 +171,8 @@ impl RxKey {
             )
             .map_err(|_| CcmpError::Integrity)?;
         *last = pn;
-        if pn > self.highest {
-            self.lost += pn - self.highest - 1;
-            self.highest = pn;
-        }
+        self.highest = self.highest.max(pn);
+        self.opened += 1;
         Ok(body)
     }
 }
@@ -218,6 +219,17 @@ mod tests {
                 rx.open(&sealed, 24).unwrap();
             }
         }
+        assert_eq!(rx.lost(), 3);
+
+        // Another TID overtakes, which is no loss.
+        header[0] = 0x88;
+        let mut qos = header.to_vec();
+        qos.extend([5, 0]);
+        let slow = tx.protect(&header.map(|b| b & !0x80), b"x").unwrap();
+        let fast = tx.protect(&qos, b"x").unwrap();
+        rx.open(&fast, 26).unwrap();
+        assert_eq!(rx.lost(), 4);
+        rx.open(&slow, 24).unwrap();
         assert_eq!(rx.lost(), 3);
     }
 

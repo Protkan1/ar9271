@@ -214,9 +214,8 @@ pub struct Station<T> {
     counters: Counters,
     /// Data frames from the access point to us, by hardware rate code.
     rates: BTreeMap<u8, RateCounters>,
-    /// Losses already counted for the current pairwise key.
+    /// Frames lost under earlier pairwise keys.
     lost_before: u64,
-    started: Instant,
 }
 
 /// Rates both sides have, or `None` if the network requires others.
@@ -286,7 +285,6 @@ impl<T: Transport> Station<T> {
             counters: Counters::default(),
             rates: BTreeMap::new(),
             lost_before: 0,
-            started: Instant::now(),
         };
         match station.associate() {
             Ok(()) => Ok(station),
@@ -396,7 +394,7 @@ impl<T: Transport> Station<T> {
             a.longest_absence,
             a.largest_sent
         );
-        log::warn!("{:?} {:?}", self.counters, self.chip.tx_counters());
+        log::warn!("{:?} {:?}", self.counters(), self.chip.tx_counters());
         log::warn!("{:?}", self.chip.firmware_counters()?);
         log::warn!(
             "transmit statistics {:x?}",
@@ -725,22 +723,7 @@ impl<T: Transport> Station<T> {
                 return Ok(());
             };
             match key.open(frame, header_len) {
-                Ok(body) => {
-                    if !group {
-                        let lost = key.lost();
-                        if lost > self.lost_before {
-                            log::debug!(
-                                "{} ms: {} lost before a frame of {} bytes",
-                                self.started.elapsed().as_millis(),
-                                lost - self.lost_before,
-                                frame.len()
-                            );
-                            self.counters.lost += lost - self.lost_before;
-                            self.lost_before = lost;
-                        }
-                    }
-                    body
-                }
+                Ok(body) => body,
                 Err(CcmpError::Replay) => {
                     self.counters.replayed += 1;
                     return Ok(());
@@ -839,8 +822,8 @@ impl<T: Transport> Station<T> {
 
         if let Some(key) = pairwise {
             self.tx_key = Some(TxKey::new(key, 0));
+            self.lost_before += self.rx_key.as_ref().map_or(0, RxKey::lost);
             self.rx_key = Some(RxKey::new(key, 0));
-            self.lost_before = 0;
         }
         if let Some(group) = group {
             let slot = &mut self.group_keys[usize::from(group.id)];
@@ -893,7 +876,10 @@ impl<T: Transport> Station<T> {
     }
 
     pub fn counters(&self) -> Counters {
-        self.counters
+        Counters {
+            lost: self.lost_before + self.rx_key.as_ref().map_or(0, RxKey::lost),
+            ..self.counters
+        }
     }
 
     /// Counters since the last call, by hardware rate code.
