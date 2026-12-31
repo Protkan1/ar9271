@@ -54,6 +54,8 @@ const ROOT: u32 = 0;
 const ADMIN: u32 = 80;
 const MAX_NETWORKS: usize = 32;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// The driver needs about this long to join after its start.
+const CONNECT_PATIENCE: Duration = Duration::from_secs(10);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(20);
 const JOIN_TIMEOUT: Duration = Duration::from_secs(60);
 const CUT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -418,6 +420,8 @@ struct State {
     held: bool,
     /// There is a driver.
     running: bool,
+    /// When it started.
+    since: Option<Instant>,
     joined: Option<Vec<u8>>,
     problem: Option<String>,
     to_driver: Option<Arc<Mutex<UnixStream>>>,
@@ -486,6 +490,7 @@ impl Service {
                 None => state.networks.clone(),
             };
             state.running = true;
+            state.since = Some(Instant::now());
             state.problem = None;
             drop(state);
 
@@ -680,6 +685,10 @@ impl Service {
     }
 
     fn look(&self) -> Result<Vec<Nearby>, String> {
+        // A search must not cut a connection that is about to be made.
+        let since = self.lock().since;
+        let left = CONNECT_PATIENCE.saturating_sub(since.map_or(CONNECT_PATIENCE, |t| t.elapsed()));
+        self.wait(left, |s| s.joined.is_some() || !s.running);
         let (joined, to_driver) = {
             let mut state = self.lock();
             state.heard.clear();
