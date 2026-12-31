@@ -11,7 +11,7 @@ use crate::eeprom::{Eeprom, Mac};
 use crate::regs::AR_D_GBL_IFS_SLOT;
 use crate::reorder::Reorder;
 use crate::rx::{Beacon, Received, Stream};
-use crate::tx::TxCounters;
+use crate::tx::{self, TxCounters};
 use crate::usb::Error;
 use crate::wpa::{self, Action, ETHERTYPE_EAPOL, RSN_BODY, Supplicant, Unsupported};
 
@@ -374,7 +374,7 @@ impl<T: Transport> Station<T> {
 
     /// Restarts a radio that went silent, without leaving the network.
     pub fn restart_radio(&mut self, eeprom: &Eeprom, frequency: u32) -> Result<(), StationError> {
-        self.explain_silence()?;
+        self.log_state()?;
         self.chip.tune(eeprom, frequency)?;
         self.chip.forget_pending();
         self.identify()?;
@@ -382,11 +382,12 @@ impl<T: Transport> Station<T> {
         Ok(())
     }
 
-    fn explain_silence(&mut self) -> Result<(), Error> {
+    /// Writes everything that may explain a problem to the log.
+    pub fn log_state(&mut self) -> Result<(), Error> {
         let ago = |t: Option<Instant>| t.map(|t| t.elapsed());
         let a = std::mem::take(&mut self.activity);
         log::warn!(
-            "no beacon for {:?}; last transfer {:?}, packet {:?}, own frame {:?} ago; \
+            "last beacon {:?} ago, transfer {:?}, packet {:?}, own frame {:?}; \
              longest absence {:?}, largest frame {}",
             self.last_beacon.elapsed(),
             ago(a.last_transfer),
@@ -867,7 +868,12 @@ impl<T: Transport> Station<T> {
         assert!(ethernet.len() >= ETHERNET_HEADER, "short Ethernet frame");
         let to = Mac(ethernet[..6].try_into().unwrap());
         let header = header([FC_DATA, TO_DS], self.network.bssid, self.own, to);
-        let body = [&SNAP, &ethernet[12..]].concat();
+        let mut body = [&SNAP, &ethernet[12..]].concat();
+        if protect && tx::fills_packet(header.len() + body.len() + ccmp::OVERHEAD) {
+            // Padding after the end of the packet inside, which has its own
+            // length, as in short Ethernet frames.
+            body.extend([0; 4]);
+        }
         let frame = if protect {
             self.tx_key
                 .as_mut()
@@ -1120,6 +1126,7 @@ mod tests {
         }
 
         fn send_data(&mut self, packet: &[u8]) -> Result<(), Error> {
+            assert!(!packet.len().is_multiple_of(512));
             assert_eq!(packet[2..4], [0x7e, 0x69]);
             assert_eq!(
                 usize::from(u16::from_le_bytes([packet[0], packet[1]])),
@@ -1327,6 +1334,19 @@ mod tests {
         assert_eq!((c.received, c.undecryptable, c.group_updates), (3, 0, 2));
         let tx = station.tx_counters();
         assert_eq!((tx.acked, tx.failed), (tx.sent, 0));
+    }
+
+    #[test]
+    fn sends_every_length() {
+        let mut station = join(FakeAp::new(MASTER)).unwrap();
+        for len in 0..=1500 {
+            let sent = [&HOST[..], &STA.0, &[8, 0], &vec![7; len]].concat();
+            station.send(&sent).unwrap();
+            let got = station.chip.transport.got.pop().unwrap();
+            let (data, padding) = got[8..].split_at(len);
+            assert_eq!(data, vec![7; len]);
+            assert!(padding.is_empty() || padding == [0; 4]);
+        }
     }
 
     #[test]

@@ -19,7 +19,10 @@
   - `feth` çifti: birini macOS kullanıyor, diğeri BPF ile okunup yazılıyor. Adresi macOS'un kendi DHCP istemcisi alıyor (`ipconfig set`). Varsayılan yol için servise geçici `PrimaryRank First` veriliyor.
   - Yetki ayrımı: sürücü normal kullanıcıyla çalışıyor. Yalnızca `helper.rs` root; arabirimi kuruyor, çerçeve taşıyor, sürücü kapanınca ya da çökünce her şeyi geri alıyor.
   - `cli/tests/bridge.rs` bunu GitHub'ın macOS 15 makinesinde deniyor: adres, DNS, varsayılan yol, 60 MB indirme (yaklaşık 100 Mbps), ping, temizlik, Control+C, sürücünün öldürülmesi.
-  - **Açık sorun:** macOS adres alıyor, ama birkaç saniye sonra beacon'lar kesiliyor. `test` komutunda (küçük paketler) olmuyor. Neden aranıyor: `-v` günlüğü sessizlik anındaki sayaçları ve registerları yazıyor. 1 saniye sessizlikte telsiz, ağdan ayrılmadan yeniden başlatılıyor.
+  - Safari'de speedtest: 35 Mbps indirme, 15 Mbps yükleme; 5 dakika video ve gezinmede 2 kopma (31.12.2026).
+  - **Açık sorun 1:** Mac'in dahili Wi-Fi kartı açıkken alıcı birkaç saniye sağır kalıyor, kapalıyken görülmedi. Kesinleşmedi.
+  - **Açık sorun 2:** ara sıra WLAN TX yazması 1 saniyede bitmiyor. Şüphe: uzunluğu 512'nin katı olan aktarımı bitiren boş USB paketi. Linux hiç böyle bir paket yollamıyor. Artık bu uzunlukta çerçevelere 4 bayt dolgu ekleniyor; donanımda henüz denenmedi.
+  - 1 saniye sessizlikte telsiz, ağdan ayrılmadan yeniden başlatılıyor. Sorun anında sayaçlar ve registerlar günlüğe yazılıyor.
   - Bağlantı koparsa kendisi yeniden bağlanıyor.
   - Eksik: IPv6 açılmıyor. `ipconfig set` Apple'ın yalnızca deneme için önerdiği bir komut.
 - `-v` günlüğü artık ekrana değil, bulunulan klasördeki `ar9271.log` dosyasına yazıyor.

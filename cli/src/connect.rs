@@ -198,6 +198,11 @@ pub fn connect() -> Result<bool, Error> {
                 let result =
                     result.and_then(|()| serve(&mut station, &mut bridge, &eeprom, frequency));
                 log::info!("{:?} {:?}", station.counters(), station.tx_counters());
+                if matches!(result, Err(Lost::Network(_)))
+                    && let Err(e) = station.log_state()
+                {
+                    log::error!("no state: {e}");
+                }
                 finish(station.leave());
                 if started.elapsed() > STABLE {
                     pause = RETRY_FIRST;

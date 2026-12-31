@@ -368,7 +368,10 @@ impl Transport for Adapter {
     }
 
     fn send_data(&mut self, packet: &[u8]) -> Result<(), Error> {
-        let failed = |e| Error::Transfer("write WLAN TX", e);
+        let failed = |e| {
+            log::error!("writing {} bytes: {e}", packet.len());
+            Error::Transfer("write WLAN TX", e)
+        };
         self.wlan_out.write(packet).map_err(failed)?;
         // Only a short packet ends a transfer.
         if packet.len().is_multiple_of(WLAN_PACKET) {

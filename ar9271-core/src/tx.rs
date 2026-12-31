@@ -121,6 +121,17 @@ impl TxState {
     }
 }
 
+/// Stream tag, HTC header and data header in front of a frame.
+const DATA_OVERHEAD: usize = 4 + 8 + 12;
+const USB_PACKET: usize = 512;
+
+/// Whether a data frame of this length would fill its last USB packet, so
+/// that only an empty packet could end the transfer. The adapter seems to
+/// stop taking data after one, and Linux never sends any.
+pub(crate) fn fills_packet(frame_len: usize) -> bool {
+    (DATA_OVERHEAD + frame_len).is_multiple_of(USB_PACKET)
+}
+
 fn packet(endpoint: u8, header: &[u8], frame: &[u8]) -> Vec<u8> {
     let message = htc::frame(endpoint, &[header, frame].concat());
     let mut out = (message.len() as u16).to_le_bytes().to_vec();
@@ -302,6 +313,14 @@ mod tests {
         assert_eq!((tx.counters.acked, tx.counters.failed), (1, 1));
         for len in 0..5 {
             tx.event(&event[..len]);
+        }
+    }
+
+    #[test]
+    fn full_packets() {
+        for len in 0..1600 {
+            let whole = packet(5, &[0; 12], &vec![0; len]).len();
+            assert_eq!(fills_packet(len), whole.is_multiple_of(512));
         }
     }
 

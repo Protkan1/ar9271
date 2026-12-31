@@ -9,6 +9,8 @@ type Cipher = ccm::Ccm<Aes128, U8, U13>;
 pub const KEY_LEN: usize = 16;
 const HEADER_LEN: usize = 8;
 const MIC_LEN: usize = 8;
+/// What `TxKey::protect` adds to a frame.
+pub const OVERHEAD: usize = HEADER_LEN + MIC_LEN;
 const EXTENDED_IV: u8 = 0x20;
 const PN_MAX: u64 = (1 << 48) - 1;
 
