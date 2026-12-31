@@ -10,6 +10,7 @@ use ar9271_core::eeprom::Eeprom;
 use ar9271_core::station::{self, Offer, Station, StationError};
 use ar9271_core::usb::{Adapter, Error};
 use ar9271_core::wpa;
+use zeroize::Zeroizing;
 
 use crate::bridge::{Bridge, Kind, read_record, write_record};
 use crate::connect::{Network, explain, finish, join, nearby, pick};
@@ -110,6 +111,7 @@ pub fn drive(once: bool) -> ExitCode {
             match read_record(&mut stream)? {
                 Some((Kind::Network, data)) if data.is_empty() => break,
                 Some((Kind::Network, data)) => {
+                    let data = Zeroizing::new(data);
                     known.push(Secret::parse(&data).ok_or(io::ErrorKind::InvalidData)?);
                 }
                 _ => return Err(io::ErrorKind::InvalidData.into()),
@@ -210,7 +212,7 @@ fn keep_online(bridge: &mut Bridge, mut network: Network, secret: &Secret) {
         if narrow && let Some(ht) = &mut network.heard.beacon.high_throughput {
             ht.second = None;
         }
-        match join(&network, secret.key, Offer::FULL, false) {
+        match join(&network, secret.key.clone(), Offer::FULL, false) {
             Ok(Ok((mut station, eeprom))) => {
                 let started = Instant::now();
                 let up = if announced {

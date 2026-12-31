@@ -4,7 +4,9 @@ use aes_kw::KekAes128;
 use hmac::{Hmac, Mac as _};
 use sha1::Sha1;
 
-use crate::ccmp::KEY_LEN;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::ccmp::{KEY_LEN, Key};
 use crate::eeprom::Mac;
 
 type HmacSha1 = Hmac<Sha1>;
@@ -73,10 +75,13 @@ pub fn check_rsn(body: &[u8]) -> Result<(), Unsupported> {
 }
 
 /// Pairwise master key from a passphrase.
-pub fn master_key(passphrase: &[u8], ssid: &[u8]) -> [u8; 32] {
-    pbkdf2::pbkdf2_hmac_array::<Sha1, 32>(passphrase, ssid, 4096)
+pub fn master_key(passphrase: &[u8], ssid: &[u8]) -> Key<32> {
+    let mut key = Key::default();
+    pbkdf2::pbkdf2_hmac::<Sha1>(passphrase, ssid, 4096, &mut *key);
+    key
 }
 
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct PairwiseKeys {
     confirmation: [u8; 16],
     encryption: [u8; 16],
@@ -93,7 +98,7 @@ fn derive(
     data.extend(a.0.max(b.0));
     data.extend(nonce_a.min(nonce_b));
     data.extend(nonce_a.max(nonce_b));
-    let mut out = [0; 60];
+    let mut out = Zeroizing::new([0; 60]);
     for (i, block) in out.chunks_mut(20).enumerate() {
         let mut h = HmacSha1::new_from_slice(master).unwrap();
         h.update(b"Pairwise key expansion\0");
@@ -157,11 +162,11 @@ impl<'a> Message<'a> {
     }
 
     /// Unwraps the key data.
-    fn decrypt(&self, key: &[u8; 16]) -> Option<Vec<u8>> {
+    fn decrypt(&self, key: &[u8; 16]) -> Option<Zeroizing<Vec<u8>>> {
         if self.info & ENCRYPTED == 0 {
             return None;
         }
-        let mut out = vec![0; self.data.len().checked_sub(8)?];
+        let mut out = Zeroizing::new(vec![0; self.data.len().checked_sub(8)?]);
         KekAes128::from(*key).unwrap(self.data, &mut out).ok()?;
         Some(out)
     }
@@ -194,7 +199,7 @@ fn build(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupKey {
     pub id: u8,
-    pub key: [u8; KEY_LEN],
+    pub key: Key<KEY_LEN>,
     pub sequence: u64,
 }
 
@@ -203,7 +208,7 @@ pub struct GroupKey {
 pub struct Action {
     /// EAPOL frame to send, before any key is installed.
     pub reply: Vec<u8>,
-    pub pairwise: Option<[u8; KEY_LEN]>,
+    pub pairwise: Option<Key<KEY_LEN>>,
     pub group: Option<GroupKey>,
 }
 
@@ -219,7 +224,7 @@ pub enum WpaError {
 }
 
 pub struct Supplicant {
-    master: [u8; 32],
+    master: Key<32>,
     own: Mac,
     bssid: Mac,
     /// RSN element body from the beacon.
@@ -233,7 +238,7 @@ pub struct Supplicant {
 
 impl Supplicant {
     pub fn new(
-        master: [u8; 32],
+        master: Key<32>,
         own: Mac,
         bssid: Mac,
         beacon_rsn: Vec<u8>,
@@ -327,9 +332,9 @@ impl Supplicant {
             .current
             .as_ref()
             .is_none_or(|c| c.temporal != keys.temporal);
-        let temporal = keys.temporal;
+        let temporal = Key::from(keys.temporal);
         if new {
-            self.current = Some(PairwiseKeys { ..*keys });
+            self.current = Some(keys.clone());
         }
         Ok(Action {
             reply,
@@ -365,7 +370,7 @@ impl Supplicant {
     }
 }
 
-type IdentifiedKey = (u8, [u8; KEY_LEN]);
+type IdentifiedKey = (u8, Key<KEY_LEN>);
 
 /// RSN element body and group key among the elements of key data.
 fn key_data(mut data: &[u8]) -> (Option<&[u8]>, Option<IdentifiedKey>) {
@@ -378,7 +383,8 @@ fn key_data(mut data: &[u8]) -> (Option<&[u8]>, Option<IdentifiedKey>) {
         match (id, body) {
             (48, _) if rsn.is_none() => rsn = Some(body),
             (0xdd, [0x00, 0x0f, 0xac, 1, id, _, key @ ..]) => {
-                group = key.try_into().ok().map(|key| (id & 3, key));
+                let key = <[u8; KEY_LEN]>::try_from(key).ok();
+                group = key.map(|key| (id & 3, key.into()));
             }
             _ => {}
         }

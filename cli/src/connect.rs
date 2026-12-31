@@ -4,12 +4,14 @@ use std::collections::HashSet;
 use std::io::{Write, stdin, stdout};
 use std::time::{Duration, Instant};
 
+use ar9271_core::ccmp::Key;
 use ar9271_core::chip::Chip;
 use ar9271_core::eeprom::{Eeprom, Mac};
 use ar9271_core::radio::Channel;
 use ar9271_core::station::{self, Offer, Station, StationError};
 use ar9271_core::usb::{Adapter, Error};
 use ar9271_core::wpa;
+use zeroize::Zeroizing;
 
 use crate::{DWELL, Heard, listen, start};
 
@@ -23,7 +25,7 @@ pub struct Network {
 }
 
 /// Lets the user pick a network and asks for its password.
-pub fn pick() -> Result<Option<(Network, [u8; 32])>, Error> {
+pub fn pick() -> Result<Option<(Network, Key<32>)>, Error> {
     println!("Ağlar aranıyor...");
     let (mut chip, eeprom) = start(1)?;
     let mut list = listen(&mut chip, &eeprom, DWELL, true)?;
@@ -61,7 +63,7 @@ pub fn nearby() -> Result<(Vec<Heard>, Mac), Error> {
 /// Joins a network, or tells why that failed.
 pub fn join(
     network: &Network,
-    master_key: [u8; 32],
+    master_key: Key<32>,
     offer: Offer,
     calibrated: bool,
 ) -> Result<Result<(Station<Adapter>, Eeprom), String>, Error> {
@@ -171,10 +173,10 @@ pub fn ask_number(question: &str, count: usize) -> Option<usize> {
 }
 
 /// Asks for the password on the terminal, without showing or logging it.
-pub fn ask_key(ssid: &[u8]) -> Option<[u8; 32]> {
+pub fn ask_key(ssid: &[u8]) -> Option<Key<32>> {
     loop {
         let password = match rpassword::prompt_password("Wi-Fi parolası (yazarken görünmez): ") {
-            Ok(p) if !p.is_empty() => p,
+            Ok(p) if !p.is_empty() => Zeroizing::new(p),
             Ok(_) => return None,
             Err(e) => {
                 println!("HATA: parola okunamadı: {e}");

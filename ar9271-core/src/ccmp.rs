@@ -3,8 +3,12 @@
 use aes::Aes128;
 use ccm::aead::{AeadInPlace, KeyInit};
 use ccm::consts::{U8, U13};
+use zeroize::Zeroizing;
 
 type Cipher = ccm::Ccm<Aes128, U8, U13>;
+
+/// Wiped from memory when it is no longer needed.
+pub type Key<const N: usize> = Zeroizing<[u8; N]>;
 
 pub const KEY_LEN: usize = 16;
 const HEADER_LEN: usize = 8;
@@ -60,13 +64,13 @@ fn cipher(key: &[u8; KEY_LEN]) -> Cipher {
 }
 
 pub struct TxKey {
-    key: [u8; KEY_LEN],
+    key: Key<KEY_LEN>,
     id: u8,
     pn: u64,
 }
 
 impl TxKey {
-    pub fn new(key: [u8; KEY_LEN], id: u8) -> Self {
+    pub fn new(key: Key<KEY_LEN>, id: u8) -> Self {
         TxKey { key, id, pn: 0 }
     }
 
@@ -117,7 +121,7 @@ pub fn key_id(frame: &[u8], header_len: usize) -> Option<u8> {
 }
 
 pub struct RxKey {
-    key: [u8; KEY_LEN],
+    key: Key<KEY_LEN>,
     /// Highest packet number accepted, per TID.
     last: [u64; 16],
     first: u64,
@@ -127,7 +131,7 @@ pub struct RxKey {
 
 impl RxKey {
     /// `sequence` is the last packet number already used with this key.
-    pub fn new(key: [u8; KEY_LEN], sequence: u64) -> Self {
+    pub fn new(key: Key<KEY_LEN>, sequence: u64) -> Self {
         RxKey {
             key,
             last: [sequence; 16],
@@ -144,7 +148,7 @@ impl RxKey {
     }
 
     pub fn same_key(&self, key: &[u8; KEY_LEN]) -> bool {
-        self.key == *key
+        *self.key == *key
     }
 
     /// Opens a protected frame and returns its body.
@@ -195,14 +199,14 @@ mod tests {
         let key: [u8; 16] = hex("c97c1f67ce371185514a8a19f2bdd52f").try_into().unwrap();
         let header = hex("0848c32c0fd2e128a57c5030f1844408abaea5b8fcba8033");
         let plain = hex("f8ba1a55d02f85ae967bb62fb6cda8eb7e78a050");
-        let mut tx = TxKey::new(key, 0);
+        let mut tx = TxKey::new(key.into(), 0);
         tx.pn = 0xb503_9776_e70c - 1;
         let sealed = tx.protect(&header, &plain).unwrap();
         assert_eq!(
             sealed[24..],
             hex("0ce70020769703b5 f3d0a2fe9a3dbf2342a643e43246e80c3c04d019 7845ce0b16f97623")
         );
-        let mut rx = RxKey::new(key, 0);
+        let mut rx = RxKey::new(key.into(), 0);
         assert_eq!(rx.open(&sealed, 24).unwrap(), plain);
         assert_eq!(rx.open(&sealed, 24), Err(CcmpError::Replay));
     }
@@ -211,8 +215,8 @@ mod tests {
     fn skipped_numbers_are_counted() {
         let mut header = [0; 24];
         header[..2].copy_from_slice(&[0x08, 0x42]);
-        let mut tx = TxKey::new([1; 16], 0);
-        let mut rx = RxKey::new([1; 16], 0);
+        let mut tx = TxKey::new([1; 16].into(), 0);
+        let mut rx = RxKey::new([1; 16].into(), 0);
         for i in 1..=10 {
             let sealed = tx.protect(&header, b"x").unwrap();
             if ![3, 4, 8].contains(&i) {
@@ -239,18 +243,24 @@ mod tests {
         header.extend(1..=18u8);
         header.extend([0x50, 0x01, 0x05, 0x00]);
         assert_eq!(header_len(&header), Some(26));
-        let sealed = TxKey::new([7; 16], 0).protect(&header, b"hello").unwrap();
+        let sealed = TxKey::new([7; 16].into(), 0)
+            .protect(&header, b"hello")
+            .unwrap();
         for at in 0..sealed.len() {
             let mut bad = sealed.clone();
             bad[at] ^= 1;
-            let opened = RxKey::new([7; 16], 0).open(&bad, 26);
+            let opened = RxKey::new([7; 16].into(), 0).open(&bad, 26);
             // Duration, and the key id and reserved bits of the CCMP header,
             // are not covered; neither is the sequence number.
             let uncovered = [2, 3, 23, 25, 28, 29].contains(&at);
             assert_eq!(opened.is_ok(), uncovered, "byte {at}");
         }
         for len in 0..sealed.len() {
-            assert!(RxKey::new([7; 16], 0).open(&sealed[..len], 26).is_err());
+            assert!(
+                RxKey::new([7; 16].into(), 0)
+                    .open(&sealed[..len], 26)
+                    .is_err()
+            );
         }
     }
 }

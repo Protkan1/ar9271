@@ -25,6 +25,8 @@ use objc2_foundation::{
     NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
 };
 
+use zeroize::Zeroizing;
+
 use crate::control::{self, Nearby, Secret};
 
 const POLL: Duration = Duration::from_secs(3);
@@ -42,7 +44,7 @@ enum Job {
     Look,
     Known(Vec<u8>),
     /// Name and password.
-    New(Vec<u8>, String),
+    New(Vec<u8>, Zeroizing<String>),
     Leave,
 }
 
@@ -283,7 +285,7 @@ impl Icon {
         self.alert("ar9271", text).runModal();
     }
 
-    fn ask_password(&self, name: &str) -> Option<String> {
+    fn ask_password(&self, name: &str) -> Option<Zeroizing<String>> {
         loop {
             let alert = self.alert(
                 &format!("“{name}” ağının parolası"),
@@ -299,7 +301,7 @@ impl Icon {
             if alert.runModal() != NSAlertFirstButtonReturn {
                 return None;
             }
-            let password = field.stringValue().to_string();
+            let password = Zeroizing::new(field.stringValue().to_string());
             if (8..=63).contains(&password.len()) {
                 return Some(password);
             }

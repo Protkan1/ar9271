@@ -15,6 +15,8 @@ use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use std::thread;
 use std::time::Duration;
 
+use zeroize::Zeroize;
+
 /// Ethernet header and 1500 bytes.
 pub const MAX_FRAME: usize = 1514;
 pub const MIN_FRAME: usize = 14;
@@ -81,7 +83,11 @@ pub fn write_record(out: &mut impl Write, kind: Kind, data: &[u8]) -> io::Result
     record.push(kind as u8);
     record.extend((data.len() as u16).to_be_bytes());
     record.extend(data);
-    out.write_all(&record)
+    let result = out.write_all(&record);
+    if kind == Kind::Network {
+        record.zeroize();
+    }
+    result
 }
 
 /// Reads one record, or `None` at the end of the stream.
