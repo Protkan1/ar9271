@@ -1,5 +1,9 @@
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod bridge;
 mod connect;
-mod dhcp;
+#[cfg(target_os = "macos")]
+mod helper;
 mod net;
 mod speed;
 
@@ -22,6 +26,12 @@ const LOG: &str = "ar9271.log";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "macos")]
+    if let [command, mac] = &args[..]
+        && command == "bridge"
+    {
+        return helper::run(mac);
+    }
     let (command, verbose): (fn() -> Result<bool, Error>, bool) =
         match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
             ["probe"] => (probe, false),

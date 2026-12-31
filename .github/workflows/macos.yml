@@ -9,8 +9,12 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal --target x86_64-apple-darwin
+      - run: rustup toolchain install stable --profile minimal --component clippy --target x86_64-apple-darwin
       - run: cargo +stable test --locked
+      - run: cargo +stable clippy --all-targets --locked -- -D warnings
+      # The bridge changes the machine's network, so nothing else runs then.
+      - run: script -q /dev/null cargo +stable test --locked --test bridge -- --ignored --nocapture --test-threads=1
+        timeout-minutes: 8
       - run: cargo +stable build --release --locked --target x86_64-apple-darwin
       # tar keeps the executable bit, which artifact zips drop.
       - run: tar -czf ar9271-macos-x86_64.tar.gz -C target/x86_64-apple-darwin/release ar9271

@@ -47,6 +47,7 @@ version = "0.1.0"
 dependencies = [
  "ar9271-core",
  "env_logger",
+ "libc",
  "log",
  "rpassword",
  "smoltcp",

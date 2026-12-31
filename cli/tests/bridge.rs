@@ -1,0 +1,315 @@
+//! Puts macOS itself on a small simulated network behind the bridge.
+//!
+//! Changes the machine's network while it runs, and needs `sudo` without a
+//! password, so it only runs when asked for:
+//! `cargo test --test bridge -- --ignored`
+#![cfg(target_os = "macos")]
+
+#[path = "../src/bridge.rs"]
+mod bridge;
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, sleep};
+use std::time::{Duration, Instant};
+
+use bridge::Bridge;
+use smoltcp::iface::{Config, Interface, SocketSet};
+use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
+use smoltcp::socket::tcp;
+use smoltcp::time::Instant as Time;
+use smoltcp::wire::{EthernetAddress, IpCidr, Ipv4Address, Ipv4Cidr};
+
+const HOST_MAC: [u8; 6] = [2, 0, 0, 0x92, 0x71, 1];
+const ROUTER_MAC: [u8; 6] = [2, 0, 0, 0x92, 0x71, 2];
+const ROUTER: [u8; 4] = [10, 92, 71, 1];
+const HOST: [u8; 4] = [10, 92, 71, 50];
+/// Reserved for documentation, so only the simulated router answers.
+const FAR_AWAY: &str = "http://198.51.100.7/";
+const FILE_LEN: usize = 60_000_000;
+
+/// Answer to a DISCOVER or REQUEST.
+fn dhcp(frame: &[u8]) -> Option<Vec<u8>> {
+    if frame.len() < 282 || frame[12..14] != [8, 0] || frame[23] != 17 || frame[36..38] != [0, 67] {
+        return None;
+    }
+    let mut options = &frame[282..];
+    let kind = loop {
+        match options {
+            [53, 1, kind, ..] => break *kind,
+            [0, rest @ ..] => options = rest,
+            [255, ..] | [] | [_] => return None,
+            [_, len, rest @ ..] => options = rest.get(usize::from(*len)..)?,
+        }
+    };
+    let answer = match kind {
+        1 => 2,
+        3 => 5,
+        _ => return None,
+    };
+    let mut p = vec![2, 1, 6, 0];
+    p.extend(&frame[46..50]);
+    p.extend([0; 8]);
+    p.extend(HOST);
+    p.extend(ROUTER);
+    p.extend([0; 4]);
+    p.extend(&frame[70..76]);
+    p.resize(236, 0);
+    p.extend([99, 130, 83, 99, 53, 1, answer, 54, 4]);
+    p.extend(ROUTER);
+    p.extend([51, 4, 0, 0, 14, 16, 1, 4, 255, 255, 255, 0, 3, 4]);
+    p.extend(ROUTER);
+    p.extend([6, 4]);
+    p.extend(ROUTER);
+    p.push(255);
+    p.resize(300, 0);
+
+    let mut ip = vec![0x45, 0];
+    ip.extend((28 + p.len() as u16).to_be_bytes());
+    ip.extend([0, 0, 0, 0, 64, 17, 0, 0]);
+    ip.extend(ROUTER);
+    ip.extend(HOST);
+    let mut sum: u32 = ip
+        .chunks(2)
+        .map(|b| u32::from(u16::from_be_bytes([b[0], b[1]])))
+        .sum();
+    sum = (sum & 0xffff) + (sum >> 16);
+    ip[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    let mut udp = vec![0, 67, 0, 68];
+    udp.extend((8 + p.len() as u16).to_be_bytes());
+    udp.extend([0, 0]);
+    Some([&HOST_MAC[..], &ROUTER_MAC, &[8, 0], &ip, &udp, &p].concat())
+}
+
+#[derive(Default)]
+struct Queues {
+    incoming: VecDeque<Vec<u8>>,
+    outgoing: VecDeque<Vec<u8>>,
+}
+struct Rx(Vec<u8>);
+struct Tx<'a>(&'a mut VecDeque<Vec<u8>>);
+
+impl phy::RxToken for Rx {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+        f(&self.0)
+    }
+}
+impl phy::TxToken for Tx<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let mut frame = vec![0; len];
+        let result = f(&mut frame);
+        self.0.push_back(frame);
+        result
+    }
+}
+impl Device for Queues {
+    type RxToken<'a> = Rx;
+    type TxToken<'a> = Tx<'a>;
+    fn receive(&mut self, _: Time) -> Option<(Rx, Tx<'_>)> {
+        Some((Rx(self.incoming.pop_front()?), Tx(&mut self.outgoing)))
+    }
+    fn transmit(&mut self, _: Time) -> Option<Tx<'_>> {
+        Some(Tx(&mut self.outgoing))
+    }
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut c = DeviceCapabilities::default();
+        c.medium = Medium::Ethernet;
+        c.max_transmission_unit = 1514;
+        c
+    }
+}
+
+/// A router that serves a file to anyone who asks any address.
+fn router(mut bridge: Bridge, stop: Arc<AtomicBool>) {
+    let mut queues = Queues::default();
+    let config = Config::new(EthernetAddress(ROUTER_MAC).into());
+    let mut iface = Interface::new(config, &mut queues, Time::now());
+    let own = Ipv4Address::from(ROUTER);
+    iface.update_ip_addrs(|a| a.push(IpCidr::Ipv4(Ipv4Cidr::new(own, 24))).unwrap());
+    iface.set_any_ip(true);
+    iface.routes_mut().add_default_ipv4_route(own).unwrap();
+    let mut sockets = SocketSet::new(vec![]);
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let buffer = || tcp::SocketBuffer::new(vec![0; 512 * 1024]);
+            sockets.add(tcp::Socket::new(buffer(), buffer()))
+        })
+        .collect();
+    // Bytes left to send, once a request came.
+    let mut left: Vec<Option<usize>> = vec![None; handles.len()];
+    let chunk = [0x55; 65536];
+
+    while !stop.load(Ordering::Relaxed) {
+        let mut idle = true;
+        while let Some(frame) = bridge.next().unwrap() {
+            idle = false;
+            // The stack would claim every address, also the one just leased.
+            if frame[12..14] == [8, 6] && frame[38..42] != ROUTER {
+                continue;
+            }
+            match dhcp(&frame) {
+                Some(answer) => bridge.send(&answer).unwrap(),
+                None => queues.incoming.push_back(frame),
+            }
+        }
+        iface.poll(Time::now(), &mut queues, &mut sockets);
+        for (handle, left) in handles.iter().zip(&mut left) {
+            let socket = sockets.get_mut::<tcp::Socket>(*handle);
+            if !socket.is_open() {
+                *left = None;
+                socket.listen(80).unwrap();
+            }
+            if left.is_none()
+                && let Ok(true) = socket.recv(|d| (d.len(), d.starts_with(b"GET ")))
+            {
+                let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {FILE_LEN}\r\n\r\n");
+                socket.send_slice(header.as_bytes()).unwrap();
+                *left = Some(FILE_LEN);
+            }
+            if let Some(n) = left {
+                while *n > 0 && socket.can_send() {
+                    *n -= socket.send_slice(&chunk[..chunk.len().min(*n)]).unwrap();
+                }
+                if *n == 0 {
+                    socket.close();
+                }
+            }
+        }
+        iface.poll(Time::now(), &mut queues, &mut sockets);
+        while let Some(frame) = queues.outgoing.pop_front() {
+            idle = false;
+            bridge.send(&frame).unwrap();
+        }
+        if idle {
+            sleep(Duration::from_micros(200));
+        }
+    }
+}
+
+fn output(program: &str, args: &[&str]) -> String {
+    let out = Command::new(program).args(args).output().unwrap();
+    let text = [out.stdout, out.stderr].concat();
+    String::from_utf8_lossy(&text).into_owned()
+}
+
+fn default_route() -> String {
+    let route = output("/sbin/route", &["-n", "get", "default"]);
+    let line = route.lines().find(|l| l.contains("interface:"));
+    line.unwrap_or("none").trim().to_owned()
+}
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while !done() {
+        assert!(Instant::now() < deadline, "no {what}");
+        sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+#[ignore = "changes the network of the machine"]
+fn macos_uses_the_bridge() {
+    let program = Path::new(env!("CARGO_BIN_EXE_ar9271"));
+    let before = default_route();
+    println!("before: {before}");
+    // Twice, to see that nothing is left behind.
+    for round in 1..=2 {
+        let mut bridge = Bridge::start(program, HOST_MAC)
+            .unwrap()
+            .expect("no helper");
+        bridge.network_up().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let network = {
+            let stop = stop.clone();
+            thread::spawn(move || router(bridge, stop))
+        };
+        let started = Instant::now();
+        wait_for("route", || default_route().ends_with("feth9271"));
+        println!("round {round}: up after {:?}", started.elapsed());
+        println!("{}", output("/sbin/ifconfig", &["feth9271"]));
+        println!("{}", output("/usr/sbin/scutil", &["--nwi"]));
+        let dns = output("/usr/sbin/scutil", &["--dns"]);
+        assert!(dns.contains("nameserver[0] : 10.92.71.1"), "{dns}");
+
+        let format = "%{http_code} %{size_download} %{speed_download}";
+        let args = ["-sS", "-m", "60", "-o", "/dev/null", "-w", format, FAR_AWAY];
+        let result = output("/usr/bin/curl", &args);
+        println!("download: {result} bytes/s");
+        assert!(result.starts_with(&format!("200 {FILE_LEN} ")), "{result}");
+        let ping = output("/sbin/ping", &["-c", "20", "-i", "0.1", "10.92.71.1"]);
+        println!("{ping}");
+        assert!(ping.contains(" 0.0% packet loss"));
+
+        stop.store(true, Ordering::Relaxed);
+        network.join().unwrap();
+        let gone = output("/sbin/ifconfig", &["feth9271"]);
+        assert!(gone.contains("does not exist"), "{gone}");
+        wait_for("way back", || default_route() == before);
+    }
+}
+
+#[test]
+#[ignore = "changes the network of the machine"]
+fn a_killed_driver_leaves_nothing_behind() {
+    // The reading end goes away without any goodbye.
+    let program = env!("CARGO_BIN_EXE_ar9271");
+    let script = format!(
+        "import os,socket,subprocess,signal\n\
+         a,b=socket.socketpair()\n\
+         subprocess.Popen(['/usr/bin/sudo','{program}','bridge','02:00:00:92:71:01'],stdin=b)\n\
+         b.close()\n\
+         assert a.recv(2)==b'\\0\\0'\n\
+         subprocess.check_call(['/sbin/ifconfig','feth9271'])\n\
+         os.kill(os.getpid(),signal.SIGKILL)\n"
+    );
+    println!("{}", output("/usr/bin/python3", &["-c", &script]));
+    wait_for("cleanup", || {
+        output("/sbin/ifconfig", &["feth9271"]).contains("does not exist")
+    });
+}
+
+#[test]
+#[ignore = "changes the network of the machine"]
+fn ctrl_c_reaches_the_driver() {
+    // Newer versions of sudo can take the terminal over.
+    let script = r#"
+import os, pty, signal, socket, subprocess, sys, time
+pid, terminal = pty.fork()
+if pid == 0:
+    got = []
+    signal.signal(signal.SIGINT, lambda *_: got.append(1))
+    a, b = socket.socketpair()
+    helper = subprocess.Popen(['/usr/bin/sudo', sys.argv[1], 'bridge', '02:00:00:92:71:01'], stdin=b)
+    b.close()
+    assert a.recv(2) == b'\0\0'
+    print('READY', flush=True)
+    end = time.time() + 5
+    while not got and time.time() < end:
+        time.sleep(0.1)
+    alive = helper.poll() is None
+    a.shutdown(socket.SHUT_RDWR)
+    code = helper.wait()
+    print('RESULT', bool(got), alive, code, flush=True)
+    time.sleep(0.5)
+    os._exit(0)
+text = b''
+while b'READY' not in text:
+    text += os.read(terminal, 1000)
+time.sleep(1)
+os.write(terminal, b'\x03')
+try:
+    while b'RESULT' not in text or not text.endswith(b'\n'):
+        text += os.read(terminal, 1000)
+except OSError:
+    pass
+print(text.decode())
+"#;
+    let program = env!("CARGO_BIN_EXE_ar9271");
+    let result = output("/usr/bin/python3", &["-c", script, program]);
+    println!("{result}");
+    assert!(result.contains("RESULT True True 0"));
+    assert!(output("/sbin/ifconfig", &["feth9271"]).contains("does not exist"));
+}

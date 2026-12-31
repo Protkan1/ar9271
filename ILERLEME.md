@@ -4,17 +4,23 @@
 - **Aşama 0 ve 1: Windows'ta ve macOS'ta geçti (30.12.2026).** Üç soğuk açılışta aynı EEPROM ve MAC okundu. macOS `sudo` istemiyor.
 - **Aşama 2: macOS'ta geçti (30.12.2026).** `ar9271 scan` telsizi açıyor, 1-13. kanalları dinleyip ağları listeliyor.
 - **Aşama 3: macOS'ta geçti (30.12.2026).** `ar9271 connect` 10 dakika bağlı kaldı: 29 çerçevenin 29'u onaylandı, beacon'ların %99,6'sı duyuldu, grup anahtarı yenilendi. 23 DHCP isteğinden 2'si cevapsız kaldı, nedeni bilinmiyor. Parola terminalde soruluyor, ekrana ve günlüğe yazılmıyor.
-- **Aşama 4: macOS'ta denendi, hız dışında geçti (30.12.2026).** Modeme 100 pingde %0 kayıp (4,3 ms), internete 50 pingde %0 kayıp, HTTP indirme çalıştı ama 0,6 Mbps (hedef 5).
+- **Aşama 4: macOS'ta geçti (31.12.2026).** İlk deneme (30.12): modeme 100 pingde %0 kayıp (4,3 ms), internete 50 pingde %0 kayıp, HTTP indirme çalıştı ama 0,6 Mbps (hedef 5).
   - Gönderme temiz: 911/911 onaylı, çoğu 54 Mbps. USB akışında kopma yok.
   - İlk tahmin (alma tarafında paket kaybı) yanlıştı: CCMP paket numaralarında hiç boşluk yok, firmware'de taşma yok.
   - Asıl neden: modem bize yalnızca 1 Mbps ile yolluyor (543 sağlam, 1 bozuk; daha hızlısını denemiyor bile).
   - Alıcı sağlam: ağdaki başka karelerden 24 Mbps ile gelen 67'nin 67'si temiz (IQ kalibrasyonu yapılmadan).
   - IQ kalibrasyonu eklendi (hesap OpenBSD'nin C fonksiyonuyla aynı), hızı düzeltmedi. Sonrasında 24 Mbps'de 61 karenin 14'ü bozuktu; kalibrasyondan mı, bilinmiyor. Şimdilik kapalı.
   - **Neden bulundu (31.12.2026):** aynı adaptör aynı modemde Linux'la 57 Mbps veriyor. `tools/kayit.sh` ile Linux'un USB trafiği kaydedildi: modem tekil çerçeveleri 1 ya da 6 Mbps ile yolluyor, hızlı olanların hepsi toplu gönderim (A-MPDU). Bu sürücü toplu gönderim teklifini (ADDBA) reddediyordu.
-  - Toplu gönderim artık kabul ediliyor, sırası karışan çerçeveler `reorder.rs` ile diziliyor. Donanımda henüz denenmedi.
+  - Toplu gönderim artık kabul ediliyor, sırası karışan çerçeveler `reorder.rs` ile diziliyor. **Aynı modemde 0,7 yerine 40,0 Mbps**, 34426 çerçevede ve 100 pingde sıfır kayıp (31.12.2026).
   - Başka bir erişim noktasında (tekil çerçeveleri de hızlı yollayan) eski haliyle 9,1-13,0 Mbps, %0 ping kaybı.
   - Sonraya kalan: 40 MHz, gönderirken toplu gönderim.
 - Aşama 4 yığını Linux'un ağ yığınına karşı sanal ağ kartıyla denendi: DHCP, ping, DNS, HTTP; %0, %1 ve %5 paket kaybıyla.
+- **Aşama 5: yazıldı, gerçek macOS'ta sahte modemle geçti, adaptörle henüz denenmedi (31.12.2026).** `ar9271 connect` artık ağı macOS'a veriyor (Aşama 3'ün 10 dakikalık denemesinin yerine).
+  - `feth` çifti: birini macOS kullanıyor, diğeri BPF ile okunup yazılıyor. Adresi macOS'un kendi DHCP istemcisi alıyor (`ipconfig set`). Varsayılan yol için servise geçici `PrimaryRank First` veriliyor.
+  - Yetki ayrımı: sürücü normal kullanıcıyla çalışıyor. Yalnızca `helper.rs` root; arabirimi kuruyor, çerçeve taşıyor, sürücü kapanınca ya da çökünce her şeyi geri alıyor.
+  - `cli/tests/bridge.rs` bunu GitHub'ın macOS 15 makinesinde deniyor: adres, DNS, varsayılan yol, 60 MB indirme (yaklaşık 100 Mbps), ping, temizlik, Control+C, sürücünün öldürülmesi.
+  - Bağlantı koparsa kendisi yeniden bağlanıyor.
+  - Eksik: IPv6 açılmıyor. `ipconfig set` Apple'ın yalnızca deneme için önerdiği bir komut.
 - `-v` günlüğü artık ekrana değil, bulunulan klasördeki `ar9271.log` dosyasına yazıyor.
 
 ## Aşama 3 nasıl doğrulandı
