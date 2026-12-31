@@ -309,7 +309,12 @@ impl<L: Link> Net<L> {
             {
                 Err(dns::GetQueryResultError::Pending) => {}
                 Ok(addresses) => {
-                    found = addresses.first().map(|IpAddress::Ipv4(a)| *a);
+                    found = addresses.iter().find_map(|a| match a {
+                        IpAddress::Ipv4(a) => Some(*a),
+                        // Exists only in tests.
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    });
                     break;
                 }
                 Err(dns::GetQueryResultError::Failed) => break,

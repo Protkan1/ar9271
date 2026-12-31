@@ -461,9 +461,9 @@ fn configure_once(cancelled: &AtomicBool, announced: &mut bool) -> io::Result<bo
     while misses < MISSES && !cancelled() {
         thread::park_timeout(WATCH_INTERVAL);
         if preference_v6.is_none()
-            && let Some((service, _)) = service(Family::V6)?
+            && let Some((id, _)) = self::service(Family::V6)?
         {
-            preference_v6 = Some(Preference::new(&service)?);
+            preference_v6 = Some(Preference::new(&id)?);
             println!("IPv6 da hazır.");
         }
         misses = if is_primary()? { 0 } else { misses + 1 };
