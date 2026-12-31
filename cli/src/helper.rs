@@ -13,7 +13,7 @@ use std::io::{self, Read, Write, stdin};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -30,6 +30,9 @@ const IPCONFIG: &str = "/usr/sbin/ipconfig";
 const NETWORKSETUP: &str = "/usr/sbin/networksetup";
 const SCUTIL: &str = "/usr/sbin/scutil";
 const ADDRESS_TIMEOUT: Duration = Duration::from_secs(30);
+const WATCH_INTERVAL: Duration = Duration::from_secs(5);
+/// Looks in a row that find another network in use.
+const MISSES: u32 = 2;
 const ADDRESS_POLL: Duration = Duration::from_millis(250);
 
 // <net/bpf.h>
@@ -384,44 +387,89 @@ impl Drop for Configuration {
 }
 
 fn configure(cancelled: &AtomicBool) -> io::Result<()> {
-    system(IPCONFIG, &["set", HOST, "DHCP"])?;
-    let mut deadline = Some(Instant::now() + ADDRESS_TIMEOUT);
-    let (service, address) = loop {
-        if cancelled.load(Ordering::Relaxed) {
+    let cancelled = || cancelled.load(Ordering::Relaxed);
+    let mut announced = false;
+    while !cancelled() {
+        system(IPCONFIG, &["set", HOST, "DHCP"])?;
+        let Some((service, address)) = wait_for_address(&cancelled)? else {
             return Ok(());
+        };
+        let preference = Preference::new(&service)?;
+        if !announced {
+            println!("İNTERNET HAZIR: Safari ve diğer uygulamalar artık bu adaptörü kullanıyor.");
+            println!("  Arabirim {HOST}, adres {address}");
+            announced = true;
         }
+        // macOS may set its networks up again, as it does while it starts.
+        let mut misses = 0;
+        while misses < MISSES && !cancelled() {
+            thread::park_timeout(WATCH_INTERVAL);
+            misses = if is_primary()? { 0 } else { misses + 1 };
+        }
+        if !cancelled() {
+            let service = service_is(&service)?;
+            println!("macOS bu ağı bıraktı (servis duruyor: {service}), yeniden ayarlanıyor.");
+        }
+        drop(preference);
+    }
+    Ok(())
+}
+
+/// The network service and its address, or `None` if it was cancelled.
+fn wait_for_address(cancelled: &impl Fn() -> bool) -> io::Result<Option<(String, String)>> {
+    let mut deadline = Some(Instant::now() + ADDRESS_TIMEOUT);
+    while !cancelled() {
         if let Some(found) = service()? {
-            break found;
+            return Ok(Some(found));
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             println!("Modem hâlâ adres vermedi, beklemeye devam ediliyor.");
             deadline = None;
         }
         thread::park_timeout(ADDRESS_POLL);
-    };
-    // Without this macOS would stay with another card. The entry is
-    // temporary: it goes away together with `scutil`, whose input closes
-    // here, or when this process ends in any other way.
-    let mut scutil = Command::new(SCUTIL)
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()?;
-    let mut input = scutil.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
-    let result = write!(
-        input,
-        "d.init\nd.add PrimaryRank First\nadd State:/Network/Service/{service} temporary\n"
-    );
-    if result.is_ok() {
-        println!("İNTERNET HAZIR: Safari ve diğer uygulamalar artık bu adaptörü kullanıyor.");
-        println!("  Arabirim {HOST}, adres {address}");
-        while !cancelled.load(Ordering::Relaxed) {
-            thread::park();
-        }
     }
-    drop(input);
-    scutil.wait()?;
-    result
+    Ok(None)
+}
+
+/// Whether macOS sends its traffic through our interface.
+fn is_primary() -> io::Result<bool> {
+    let shown = scutil("show State:/Network/Global/IPv4")?;
+    let ours = format!("PrimaryInterface : {HOST}");
+    Ok(shown.lines().any(|l| l.trim() == ours))
+}
+
+fn service_is(id: &str) -> io::Result<bool> {
+    Ok(service()?.is_some_and(|(found, _)| found == id))
+}
+
+/// Makes macOS prefer a network service. The entry is temporary: it goes
+/// away together with `scutil`, whose input closes when this is dropped, or
+/// when this process ends in any other way.
+struct Preference(Child);
+
+impl Preference {
+    fn new(service: &str) -> io::Result<Self> {
+        let scutil = Command::new(SCUTIL)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let mut preference = Preference(scutil);
+        let input = preference.0.stdin.as_mut();
+        write!(
+            input.ok_or(io::ErrorKind::BrokenPipe)?,
+            "d.init\nd.add PrimaryRank First\n\
+             add State:/Network/Service/{service} temporary\n"
+        )?;
+        Ok(preference)
+    }
+}
+
+impl Drop for Preference {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
 }
 
 fn scutil(command: &str) -> io::Result<String> {

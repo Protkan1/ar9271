@@ -244,6 +244,14 @@ fn macos_uses_the_bridge() {
         println!("{ping}");
         assert!(ping.contains(" 0.0% packet loss"));
 
+        // Something takes the network away from macOS.
+        output(
+            "/usr/bin/sudo",
+            &["/usr/sbin/ipconfig", "set", "feth9271", "NONE"],
+        );
+        wait_for("loss", || !default_route().ends_with("feth9271"));
+        wait_for("route again", || default_route().ends_with("feth9271"));
+
         stop.store(true, Ordering::Relaxed);
         network.join().unwrap();
         let gone = output("/sbin/ifconfig", &["feth9271"]);
