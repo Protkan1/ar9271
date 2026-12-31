@@ -1,13 +1,17 @@
-//! WPA2-Personal: the 4-way handshake and group key updates, station side.
+//! WPA2- and WPA3-Personal: the 4-way handshake and group key updates,
+//! station side. How WPA3 gets its master key is in `sae`.
 
 use aes_kw::KekAes128;
 use hmac::{Hmac, Mac as _};
 use sha1::Sha1;
 
+use p256::elliptic_curve::subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::bip::{IntegrityKey, cmac};
 use crate::ccmp::{KEY_LEN, Key};
 use crate::eeprom::Mac;
+use crate::sae;
 
 type HmacSha1 = Hmac<Sha1>;
 
@@ -22,8 +26,6 @@ const ERROR: u16 = 1 << 10;
 const REQUEST: u16 = 1 << 11;
 const ENCRYPTED: u16 = 1 << 12;
 const VERSION_MASK: u16 = 7;
-/// HMAC-SHA1 for integrity and AES key wrap.
-const VERSION_AES: u16 = 2;
 
 const TYPE_KEY: u8 = 3;
 const DESCRIPTOR_RSN: u8 = 2;
@@ -35,8 +37,61 @@ const MIC_AT: usize = 81;
 pub const RSN_BODY: [u8; 20] = [
     1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0,
 ];
+/// The same with SAE and protected management frames, as WPA3 requires.
+pub const RSN_BODY_SAE: [u8; 20] = [
+    1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 8, 0xc0, 0,
+];
+/// "Hash to element" in the body of the RSN extension element.
+pub const DIRECT: u8 = 0x20;
 
-/// Why a network cannot be joined with WPA2-Personal and CCMP.
+/// Where the master key comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    /// WPA2: the password itself.
+    Psk,
+    /// WPA3: an exchange that proves the password.
+    Sae,
+}
+
+/// Which of them a network offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Methods {
+    pub psk: bool,
+    pub sae: bool,
+}
+
+impl Method {
+    pub fn rsn_body(self) -> &'static [u8] {
+        match self {
+            Method::Psk => &RSN_BODY,
+            Method::Sae => &RSN_BODY_SAE,
+        }
+    }
+
+    /// Key descriptor version: AES key wrap with HMAC-SHA1, or "whatever
+    /// the method says".
+    fn version(self) -> u16 {
+        match self {
+            Method::Psk => 2,
+            Method::Sae => 0,
+        }
+    }
+
+    /// Integrity code of a whole EAPOL frame, whose MIC field counts as zero.
+    fn code(self, key: &[u8; 16], frame: &[u8]) -> [u8; 16] {
+        let parts = [&frame[..MIC_AT], &[0; 16], &frame[MIC_AT + 16..]];
+        match self {
+            Method::Psk => {
+                let mut h = HmacSha1::new_from_slice(key).unwrap();
+                parts.iter().for_each(|p| h.update(p));
+                h.finalize().into_bytes()[..16].try_into().unwrap()
+            }
+            Method::Sae => cmac(key, &parts).finalize().into_bytes().into(),
+        }
+    }
+}
+
+/// Why a network cannot be joined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unsupported {
     NoRsn,
@@ -46,32 +101,48 @@ pub enum Unsupported {
     ManagementProtection,
 }
 
-/// Checks an RSN element body from a beacon.
-pub fn check_rsn(body: &[u8]) -> Result<(), Unsupported> {
+/// Reads an RSN element body from a beacon.
+pub fn check_rsn(body: &[u8]) -> Result<Methods, Unsupported> {
+    const CCMP: [u8; 4] = [0x00, 0x0f, 0xac, 4];
+    const PSK: [u8; 4] = [0x00, 0x0f, 0xac, 2];
+    const SAE: [u8; 4] = [0x00, 0x0f, 0xac, 8];
+    const BIP: [u8; 4] = [0x00, 0x0f, 0xac, 6];
+    const PROTECTION_REQUIRED: u8 = 0x40;
+    const PROTECTION_CAPABLE: u8 = 0x80;
     let suite = |at: usize| body.get(at..at + 4);
-    let list = |at: usize| {
+    let list = |at: usize, size: usize| {
         let count = body.get(at..at + 2)?;
         let count = usize::from(u16::from_le_bytes([count[0], count[1]]));
-        let end = at + 2 + 4 * count;
+        let end = at + 2 + size * count;
         Some((body.get(at + 2..end)?, end))
     };
     let has = |list: &[u8], suite: [u8; 4]| list.as_chunks::<4>().0.contains(&suite);
-    if suite(2).ok_or(Unsupported::NoRsn)? != [0x00, 0x0f, 0xac, 4] {
+    if suite(2).ok_or(Unsupported::NoRsn)? != CCMP {
         return Err(Unsupported::GroupCipher);
     }
-    let (pairwise, at) = list(6).ok_or(Unsupported::PairwiseCipher)?;
-    if !has(pairwise, [0x00, 0x0f, 0xac, 4]) {
+    let (pairwise, at) = list(6, 4).ok_or(Unsupported::PairwiseCipher)?;
+    if !has(pairwise, CCMP) {
         return Err(Unsupported::PairwiseCipher);
     }
-    let (akms, at) = list(at).ok_or(Unsupported::KeyManagement)?;
-    if !has(akms, [0x00, 0x0f, 0xac, 2]) {
-        return Err(Unsupported::KeyManagement);
+    let (methods, at) = list(at, 4).ok_or(Unsupported::KeyManagement)?;
+    let protection = body.get(at).copied().unwrap_or(0);
+    // After the capabilities and a list of earlier keys; BIP if left out.
+    let management = list(at + 2, 16).and_then(|(_, at)| suite(at));
+    let offered = Methods {
+        psk: has(methods, PSK),
+        sae: has(methods, SAE),
+    };
+    let usable = Methods {
+        psk: offered.psk && protection & PROTECTION_REQUIRED == 0,
+        sae: offered.sae
+            && protection & PROTECTION_CAPABLE != 0
+            && management.is_none_or(|m| m == BIP),
+    };
+    match (usable.psk || usable.sae, offered.psk || offered.sae) {
+        (true, _) => Ok(usable),
+        (false, true) => Err(Unsupported::ManagementProtection),
+        (false, false) => Err(Unsupported::KeyManagement),
     }
-    // Management frame protection required.
-    if body.get(at).is_some_and(|c| c & 0x40 != 0) {
-        return Err(Unsupported::ManagementProtection);
-    }
-    Ok(())
 }
 
 /// Pairwise master key from a passphrase.
@@ -89,6 +160,7 @@ struct PairwiseKeys {
 }
 
 fn derive(
+    method: Method,
     master: &[u8; 32],
     (a, b): (Mac, Mac),
     (nonce_a, nonce_b): (&[u8; 32], &[u8; 32]),
@@ -98,28 +170,26 @@ fn derive(
     data.extend(a.0.max(b.0));
     data.extend(nonce_a.min(nonce_b));
     data.extend(nonce_a.max(nonce_b));
+    const LABEL: &[u8] = b"Pairwise key expansion";
     let mut out = Zeroizing::new([0; 60]);
-    for (i, block) in out.chunks_mut(20).enumerate() {
-        let mut h = HmacSha1::new_from_slice(master).unwrap();
-        h.update(b"Pairwise key expansion\0");
-        h.update(&data);
-        h.update(&[i as u8]);
-        block.copy_from_slice(&h.finalize().into_bytes());
+    match method {
+        Method::Psk => {
+            for (i, block) in out.chunks_mut(20).enumerate() {
+                let mut h = HmacSha1::new_from_slice(master).unwrap();
+                h.update(LABEL);
+                h.update(&[0]);
+                h.update(&data);
+                h.update(&[i as u8]);
+                block.copy_from_slice(&h.finalize().into_bytes());
+            }
+        }
+        Method::Sae => out[..48].copy_from_slice(&*sae::kdf::<48>(master, LABEL, &[&data])),
     }
     PairwiseKeys {
         confirmation: out[..16].try_into().unwrap(),
         encryption: out[16..32].try_into().unwrap(),
         temporal: out[32..48].try_into().unwrap(),
     }
-}
-
-/// Integrity code of a whole EAPOL frame, whose MIC field counts as zero.
-fn integrity(key: &[u8; 16], frame: &[u8]) -> HmacSha1 {
-    let mut h = HmacSha1::new_from_slice(key).unwrap();
-    h.update(&frame[..MIC_AT]);
-    h.update(&[0; 16]);
-    h.update(&frame[MIC_AT + 16..]);
-    h
 }
 
 struct Message<'a> {
@@ -155,10 +225,9 @@ impl<'a> Message<'a> {
         })
     }
 
-    fn verify(&self, key: &[u8; 16]) -> bool {
-        integrity(key, self.frame)
-            .verify_truncated_left(&self.frame[MIC_AT..MIC_AT + 16])
-            .is_ok()
+    fn verify(&self, method: Method, key: &[u8; 16]) -> bool {
+        let code = method.code(key, self.frame);
+        code.ct_eq(&self.frame[MIC_AT..MIC_AT + 16]).into()
     }
 
     /// Unwraps the key data.
@@ -173,6 +242,7 @@ impl<'a> Message<'a> {
 }
 
 fn build(
+    method: Method,
     version: u8,
     info: u16,
     replay: u64,
@@ -183,7 +253,7 @@ fn build(
     let mut f = vec![version, TYPE_KEY];
     f.extend(((95 + data.len()) as u16).to_be_bytes());
     f.push(DESCRIPTOR_RSN);
-    f.extend((info | MIC | VERSION_AES).to_be_bytes());
+    f.extend((info | MIC | method.version()).to_be_bytes());
     f.extend([0, 0]);
     f.extend(replay.to_be_bytes());
     f.extend(nonce);
@@ -191,8 +261,8 @@ fn build(
     f.extend([0; 16 + 8 + 8 + 16]);
     f.extend((data.len() as u16).to_be_bytes());
     f.extend(data);
-    let mic = integrity(key, &f).finalize().into_bytes();
-    f[MIC_AT..MIC_AT + 16].copy_from_slice(&mic[..16]);
+    let code = method.code(key, &f);
+    f[MIC_AT..MIC_AT + 16].copy_from_slice(&code);
     f
 }
 
@@ -204,12 +274,13 @@ pub struct GroupKey {
 }
 
 /// What to do after a handshake message, in this order.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Action {
     /// EAPOL frame to send, before any key is installed.
     pub reply: Vec<u8>,
     pub pairwise: Option<Key<KEY_LEN>>,
     pub group: Option<GroupKey>,
+    /// For management frames to everybody.
+    pub integrity: Option<IntegrityKey>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,12 +294,22 @@ pub enum WpaError {
     NoGroupKey,
 }
 
+/// What the access point beacons about its security: the bodies of the RSN
+/// element and its extension.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Announced {
+    pub rsn: Vec<u8>,
+    pub extension: Option<Vec<u8>>,
+}
+
 pub struct Supplicant {
+    method: Method,
+    /// Whether "hash to element" was used.
+    direct: bool,
     master: Key<32>,
     own: Mac,
     bssid: Mac,
-    /// RSN element body from the beacon.
-    beacon_rsn: Vec<u8>,
+    announced: Announced,
     random: fn() -> [u8; 32],
     /// Nonces and keys of a handshake in progress.
     pending: Option<([u8; 32], [u8; 32], PairwiseKeys)>,
@@ -238,17 +319,20 @@ pub struct Supplicant {
 
 impl Supplicant {
     pub fn new(
+        (method, direct): (Method, bool),
         master: Key<32>,
         own: Mac,
         bssid: Mac,
-        beacon_rsn: Vec<u8>,
+        announced: Announced,
         random: fn() -> [u8; 32],
     ) -> Self {
         Supplicant {
+            method,
+            direct,
             master,
             own,
             bssid,
-            beacon_rsn,
+            announced,
             random,
             pending: None,
             current: None,
@@ -258,7 +342,7 @@ impl Supplicant {
 
     pub fn handle(&mut self, frame: &[u8]) -> Result<Action, WpaError> {
         let m = Message::parse(frame).ok_or(WpaError::Malformed)?;
-        if m.info & VERSION_MASK != VERSION_AES
+        if m.info & VERSION_MASK != self.method.version()
             || m.info & ACK == 0
             || m.info & (ERROR | REQUEST) != 0
         {
@@ -282,10 +366,21 @@ impl Supplicant {
             Some((theirs, ours, _)) if *theirs == m.nonce => *ours,
             _ => (self.random)(),
         };
-        let keys = derive(&self.master, (self.own, self.bssid), (&m.nonce, &own_nonce));
-        let mut rsn = vec![48, RSN_BODY.len() as u8];
-        rsn.extend(RSN_BODY);
+        let keys = derive(
+            self.method,
+            &self.master,
+            (self.own, self.bssid),
+            (&m.nonce, &own_nonce),
+        );
+        // The same as in the association request.
+        let body = self.method.rsn_body();
+        let mut rsn = vec![48, body.len() as u8];
+        rsn.extend(body);
+        if self.direct {
+            rsn.extend([244, 1, DIRECT]);
+        }
         let reply = build(
+            self.method,
             version,
             PAIRWISE,
             m.replay,
@@ -298,6 +393,7 @@ impl Supplicant {
             reply,
             pairwise: None,
             group: None,
+            integrity: None,
         }
     }
 
@@ -309,17 +405,21 @@ impl Supplicant {
         if *their_nonce != m.nonce {
             return Err(WpaError::Unexpected);
         }
-        if !m.verify(&keys.confirmation) {
+        if !m.verify(self.method, &keys.confirmation) {
             return Err(WpaError::Integrity);
         }
         let data = m.decrypt(&keys.encryption).ok_or(WpaError::Integrity)?;
-        let (rsn, group) = key_data(&data);
-        if rsn != Some(&self.beacon_rsn[..]) {
+        let data = key_data(&data);
+        let same = data.rsn == Some(&self.announced.rsn[..])
+            && (self.method == Method::Psk
+                || data.extension == self.announced.extension.as_deref());
+        if !same {
             return Err(WpaError::RsnMismatch);
         }
-        let (id, key) = group.ok_or(WpaError::NoGroupKey)?;
+        let (id, key) = data.group.ok_or(WpaError::NoGroupKey)?;
         self.replay = Some(m.replay);
         let reply = build(
+            self.method,
             version,
             PAIRWISE | SECURE,
             m.replay,
@@ -344,6 +444,7 @@ impl Supplicant {
                 key,
                 sequence: m.sequence,
             }),
+            integrity: data.integrity,
         })
     }
 
@@ -352,44 +453,69 @@ impl Supplicant {
         if m.info & SECURE == 0 {
             return Err(WpaError::Unexpected);
         }
-        if !m.verify(&keys.confirmation) {
+        if !m.verify(self.method, &keys.confirmation) {
             return Err(WpaError::Integrity);
         }
         let data = m.decrypt(&keys.encryption).ok_or(WpaError::Integrity)?;
-        let (id, key) = key_data(&data).1.ok_or(WpaError::NoGroupKey)?;
+        let data = key_data(&data);
+        let (id, key) = data.group.ok_or(WpaError::NoGroupKey)?;
         self.replay = Some(m.replay);
         Ok(Action {
-            reply: build(version, SECURE, m.replay, &[0; 32], &[], &keys.confirmation),
+            reply: build(
+                self.method,
+                version,
+                SECURE,
+                m.replay,
+                &[0; 32],
+                &[],
+                &keys.confirmation,
+            ),
             pairwise: None,
             group: Some(GroupKey {
                 id,
                 key,
                 sequence: m.sequence,
             }),
+            integrity: data.integrity,
         })
     }
 }
 
-type IdentifiedKey = (u8, Key<KEY_LEN>);
+/// What the elements of key data say.
+#[derive(Default)]
+struct KeyData<'a> {
+    rsn: Option<&'a [u8]>,
+    extension: Option<&'a [u8]>,
+    group: Option<(u8, Key<KEY_LEN>)>,
+    integrity: Option<IntegrityKey>,
+}
 
-/// RSN element body and group key among the elements of key data.
-fn key_data(mut data: &[u8]) -> (Option<&[u8]>, Option<IdentifiedKey>) {
-    let (mut rsn, mut group) = (None, None);
+fn key_data(mut data: &[u8]) -> KeyData<'_> {
+    let mut out = KeyData::default();
     while let [id, len, tail @ ..] = data {
         let Some((body, next)) = tail.split_at_checked(usize::from(*len)) else {
             break;
         };
         data = next;
         match (id, body) {
-            (48, _) if rsn.is_none() => rsn = Some(body),
+            (48, _) if out.rsn.is_none() => out.rsn = Some(body),
+            (244, _) if out.extension.is_none() => out.extension = Some(body),
             (0xdd, [0x00, 0x0f, 0xac, 1, id, _, key @ ..]) => {
                 let key = <[u8; KEY_LEN]>::try_from(key).ok();
-                group = key.map(|key| (id & 3, key.into()));
+                out.group = key.map(|key| (id & 3, key.into()));
+            }
+            (0xdd, [0x00, 0x0f, 0xac, 9, id, 0, rest @ ..]) if matches!(id, 4 | 5) => {
+                if let Some((n, key)) = rest.split_first_chunk::<6>()
+                    && let Ok(key) = <[u8; KEY_LEN]>::try_from(key)
+                {
+                    let last = u64::from_le_bytes([n[0], n[1], n[2], n[3], n[4], n[5], 0, 0]);
+                    out.integrity = Some(IntegrityKey::new(key.into(), u16::from(*id), last));
+                }
             }
             _ => {}
         }
     }
-    (rsn, group)
+    out
 }
 
 #[cfg(test)]
@@ -399,8 +525,14 @@ pub(crate) mod tests {
     const AP: Mac = Mac([2, 0, 0, 0, 0, 2]);
     const STA: Mac = Mac([2, 0, 0, 0, 0, 1]);
 
+    /// Key for management frames, used seven times before.
+    pub(crate) const INTEGRITY: [u8; 16] = [6; 16];
+
     /// The access point's side, for tests.
     pub(crate) struct Authenticator {
+        method: Method,
+        /// Body of the station's RSN extension element.
+        pub direct: bool,
         master: [u8; 32],
         ap: Mac,
         sta: Mac,
@@ -410,8 +542,10 @@ pub(crate) mod tests {
     }
 
     impl Authenticator {
-        pub(crate) fn new(master: [u8; 32], ap: Mac, sta: Mac) -> Self {
+        pub(crate) fn new(method: Method, master: [u8; 32], ap: Mac, sta: Mac) -> Self {
             Authenticator {
+                method,
+                direct: false,
                 master,
                 ap,
                 sta,
@@ -424,8 +558,16 @@ pub(crate) mod tests {
         pub(crate) fn first(&mut self) -> Vec<u8> {
             self.replay += 1;
             let info = PAIRWISE | ACK;
-            let mut f = build(2, info, self.replay, &self.nonce, &[], &[0; 16]);
-            f[5..7].copy_from_slice(&(info | VERSION_AES).to_be_bytes());
+            let mut f = build(
+                self.method,
+                2,
+                info,
+                self.replay,
+                &self.nonce,
+                &[],
+                &[0; 16],
+            );
+            f[5..7].copy_from_slice(&(info | self.method.version()).to_be_bytes());
             f[MIC_AT..MIC_AT + 16].fill(0);
             f
         }
@@ -433,11 +575,18 @@ pub(crate) mod tests {
         /// Checks message 2 and returns the temporal key.
         pub(crate) fn second(&mut self, frame: &[u8]) -> [u8; 16] {
             let m = Message::parse(frame).unwrap();
-            assert_eq!(m.info, PAIRWISE | MIC | VERSION_AES);
+            assert_eq!(m.info, PAIRWISE | MIC | self.method.version());
             assert_eq!(m.replay, self.replay);
-            assert_eq!(m.data[2..], RSN_BODY);
-            let keys = derive(&self.master, (self.ap, self.sta), (&self.nonce, &m.nonce));
-            assert!(m.verify(&keys.confirmation));
+            assert_eq!(m.data[2..22], *self.method.rsn_body());
+            let extension: &[u8] = if self.direct { &[244, 1, DIRECT] } else { &[] };
+            assert_eq!(m.data[22..], *extension);
+            let keys = derive(
+                self.method,
+                &self.master,
+                (self.ap, self.sta),
+                (&self.nonce, &m.nonce),
+            );
+            assert!(m.verify(self.method, &keys.confirmation));
             let temporal = keys.temporal;
             self.keys = Some(keys);
             temporal
@@ -455,6 +604,7 @@ pub(crate) mod tests {
                 .wrap(&data, &mut wrapped)
                 .unwrap();
             build(
+                self.method,
                 2,
                 info | ACK | SECURE | ENCRYPTED,
                 self.replay,
@@ -474,6 +624,14 @@ pub(crate) mod tests {
             let mut data = vec![48, rsn.len() as u8];
             data.extend(rsn);
             data.extend(Self::group_element(id, group));
+            if self.direct {
+                data.extend([244, 1, DIRECT]);
+            }
+            if self.method == Method::Sae {
+                data.extend([0xdd, 28, 0x00, 0x0f, 0xac, 9, 4, 0]);
+                data.extend([7, 0, 0, 0, 0, 0]);
+                data.extend(INTEGRITY);
+            }
             self.keyed(PAIRWISE | INSTALL, self.nonce, data)
         }
 
@@ -484,18 +642,26 @@ pub(crate) mod tests {
         pub(crate) fn confirm(&self, frame: &[u8], pairwise: bool) {
             let m = Message::parse(frame).unwrap();
             let kind = if pairwise { PAIRWISE } else { 0 };
-            assert_eq!(m.info, kind | MIC | SECURE | VERSION_AES);
+            assert_eq!(m.info, kind | MIC | SECURE | self.method.version());
             assert_eq!(m.replay, self.replay);
-            assert!(m.verify(&self.keys.as_ref().unwrap().confirmation));
+            assert!(m.verify(self.method, &self.keys.as_ref().unwrap().confirmation));
         }
     }
 
     fn pair() -> (Supplicant, Authenticator) {
+        pair_with(Method::Psk)
+    }
+
+    fn pair_with(method: Method) -> (Supplicant, Authenticator) {
         let master = master_key(b"password", b"IEEE");
-        (
-            Supplicant::new(master.clone(), STA, AP, RSN_BODY.to_vec(), || [0x55; 32]),
-            Authenticator::new(*master, AP, STA),
-        )
+        let announced = Announced {
+            rsn: method.rsn_body().to_vec(),
+            extension: None,
+        };
+        let sta = Supplicant::new((method, false), master.clone(), STA, AP, announced, || {
+            [0x55; 32]
+        });
+        (sta, Authenticator::new(method, *master, AP, STA))
     }
 
     /// Values computed independently with Python's hashlib and hmac.
@@ -506,10 +672,15 @@ pub(crate) mod tests {
             master[..8],
             [0xf4, 0x2c, 0x6f, 0xc5, 0x2d, 0xf0, 0xeb, 0xef]
         );
-        let k = derive(&master, (STA, AP), (&[0xaa; 32], &[0x55; 32]));
+        let k = derive(Method::Psk, &master, (STA, AP), (&[0xaa; 32], &[0x55; 32]));
         assert_eq!(k.confirmation[..4], [0xe4, 0x10, 0x17, 0x95]);
         assert_eq!(k.encryption[..4], [0x3a, 0x68, 0xdc, 0xf9]);
         assert_eq!(k.temporal[..4], [0x8c, 0x04, 0xc5, 0x99]);
+        let nonces = (&[0xaa; 32], &[0x55; 32]);
+        let k = derive(Method::Sae, &[3; 32], (STA, AP), nonces);
+        assert_eq!(k.confirmation[..4], [0xac, 0xc5, 0xdd, 0xba]);
+        assert_eq!(k.encryption[..4], [0x98, 0xc6, 0x1e, 0x3c]);
+        assert_eq!(k.temporal[..4], [0x5d, 0xf9, 0x9a, 0x0d]);
     }
 
     #[test]
@@ -518,7 +689,7 @@ pub(crate) mod tests {
         let first = ap.first();
         let second = sta.handle(&first).unwrap();
         assert_eq!(second.pairwise, None);
-        assert_eq!(sta.handle(&first).unwrap(), second);
+        assert_eq!(sta.handle(&first).unwrap().reply, second.reply);
         let temporal = ap.second(&second.reply);
 
         let third = ap.third(&RSN_BODY, 1, [9; 16]);
@@ -526,7 +697,7 @@ pub(crate) mod tests {
         assert_eq!(done.pairwise, Some(temporal.into()));
         assert_eq!(done.group.as_ref().unwrap().key[..], [9; 16]);
         ap.confirm(&done.reply, true);
-        assert_eq!(sta.handle(&third), Err(WpaError::Replay));
+        assert_eq!(sta.handle(&third).err(), Some(WpaError::Replay));
 
         // A new message 3 is answered, but installs nothing twice.
         let again = ap.third(&RSN_BODY, 1, [9; 16]);
@@ -549,7 +720,7 @@ pub(crate) mod tests {
         let mut other_rsn = RSN_BODY;
         other_rsn[18] = 1;
         let downgrade = ap.third(&other_rsn, 1, [9; 16]);
-        assert_eq!(sta.handle(&downgrade), Err(WpaError::RsnMismatch));
+        assert_eq!(sta.handle(&downgrade).err(), Some(WpaError::RsnMismatch));
         let third = ap.third(&RSN_BODY, 1, [9; 16]);
         for at in 0..third.len() {
             let mut bad = third.clone();
@@ -562,15 +733,63 @@ pub(crate) mod tests {
         assert!(sta.handle(&third).is_ok());
 
         // A wrong password shows as a bad MIC on message 2.
-        let mut wrong = Supplicant::new([1; 32].into(), STA, AP, vec![], || [0x55; 32]);
+        let psk = (Method::Psk, false);
+        let mut wrong = Supplicant::new(psk, [1; 32].into(), STA, AP, Announced::default(), || {
+            [0x55; 32]
+        });
         let reply = wrong.handle(&first).unwrap().reply;
         let m = Message::parse(&reply).unwrap();
-        assert!(!m.verify(&ap.keys.as_ref().unwrap().confirmation));
+        assert!(!m.verify(Method::Psk, &ap.keys.as_ref().unwrap().confirmation));
+    }
+
+    #[test]
+    fn handshake_of_wpa3() {
+        let (mut sta, mut ap) = pair_with(Method::Sae);
+        let second = sta.handle(&ap.first()).unwrap();
+        let temporal = ap.second(&second.reply);
+        // The other method's descriptor is refused.
+        let (mut old, _) = pair();
+        assert_eq!(old.handle(&ap.first()).err(), Some(WpaError::Unexpected));
+
+        // The extension element was not in the beacon, or is missing.
+        ap.direct = true;
+        let third = ap.third(&RSN_BODY_SAE, 1, [9; 16]);
+        assert_eq!(sta.handle(&third).err(), Some(WpaError::RsnMismatch));
+        ap.direct = false;
+        sta.announced.extension = Some(vec![DIRECT]);
+        let third = ap.third(&RSN_BODY_SAE, 1, [9; 16]);
+        assert_eq!(sta.handle(&third).err(), Some(WpaError::RsnMismatch));
+        sta.announced.extension = None;
+
+        let third = ap.third(&RSN_BODY_SAE, 1, [9; 16]);
+        for at in 0..third.len() {
+            let mut bad = third.clone();
+            bad[at] ^= 4;
+            assert!(sta.handle(&bad).is_err(), "byte {at}");
+        }
+        let done = sta.handle(&third).unwrap();
+        ap.confirm(&done.reply, true);
+        assert_eq!(done.pairwise, Some(temporal.into()));
+        assert!(done.integrity.unwrap().same_key(&INTEGRITY));
     }
 
     #[test]
     fn network_requirements() {
-        assert_eq!(check_rsn(&RSN_BODY), Ok(()));
+        let only = |sae: bool| Methods { psk: !sae, sae };
+        assert_eq!(check_rsn(&RSN_BODY), Ok(only(false)));
+        assert_eq!(check_rsn(&RSN_BODY_SAE), Ok(only(true)));
+        // Both, with the management cipher spelled out.
+        let mut both = RSN_BODY[..12].to_vec();
+        both.extend([2, 0, 0, 0x0f, 0xac, 2, 0, 0x0f, 0xac, 8, 0x80, 0]);
+        let offered = Methods {
+            psk: true,
+            sae: true,
+        };
+        assert_eq!(check_rsn(&both), Ok(offered));
+        both.extend([0, 0, 0, 0x0f, 0xac, 6]);
+        assert_eq!(check_rsn(&both), Ok(offered));
+        *both.last_mut().unwrap() = 11;
+        assert_eq!(check_rsn(&both), Ok(only(false)));
         let with = |at: usize, v: u8| {
             let mut b = RSN_BODY;
             b[at] = v;
@@ -578,8 +797,9 @@ pub(crate) mod tests {
         };
         assert_eq!(with(5, 2), Err(Unsupported::GroupCipher));
         assert_eq!(with(11, 2), Err(Unsupported::PairwiseCipher));
-        assert_eq!(with(17, 8), Err(Unsupported::KeyManagement));
-        assert_eq!(with(18, 0x80), Ok(()));
+        assert_eq!(with(17, 1), Err(Unsupported::KeyManagement));
+        assert_eq!(with(17, 8), Err(Unsupported::ManagementProtection));
+        assert_eq!(with(18, 0x80), Ok(only(false)));
         assert_eq!(with(18, 0xc0), Err(Unsupported::ManagementProtection));
         for len in 0..18 {
             assert!(check_rsn(&RSN_BODY[..len]).is_err());

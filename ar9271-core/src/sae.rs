@@ -31,7 +31,7 @@ const ORDER: U256 =
 /// Always this many, so that the time tells nothing about the password. The
 /// chance that none of them fits is 1 in 2^40.
 const ROUNDS: u8 = 40;
-const COMMIT_LEN: usize = 32 + 64;
+pub(crate) const COMMIT_LEN: usize = 32 + 64;
 
 fn hmac(key: &[u8], parts: &[&[u8]]) -> Zeroizing<[u8; 32]> {
     let mut h = HmacSha256::new_from_slice(key).unwrap();
@@ -105,6 +105,40 @@ impl Drop for PasswordPoint {
     }
 }
 
+/// A password for one network name.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Password {
+    text: Zeroizing<Vec<u8>>,
+    point: PasswordPoint,
+}
+
+impl Password {
+    pub fn new(ssid: &[u8], text: &[u8]) -> Self {
+        Password {
+            text: Zeroizing::new(text.to_vec()),
+            point: PasswordPoint::new(ssid, text),
+        }
+    }
+
+    pub fn text(&self) -> &[u8] {
+        &self.text
+    }
+
+    /// Begins an exchange, with "hash to element" if the network has it.
+    pub fn start(
+        &self,
+        direct: bool,
+        own: Mac,
+        peer: Mac,
+        random: fn() -> [u8; 32],
+    ) -> Option<Exchange> {
+        match direct {
+            true => Some(Exchange::direct(&self.point, own, peer, random)),
+            false => Exchange::hunting(&self.text, own, peer, random),
+        }
+    }
+}
+
 /// The older way to turn a password into a point, "hunting and pecking".
 fn hunt(password: &[u8], own: Mac, peer: Mac) -> Option<ProjectivePoint> {
     let addresses = addresses(own, peer);
@@ -139,7 +173,7 @@ pub enum SaeError {
 }
 
 /// Scalar and element, as they go over the air.
-type Commit = [u8; COMMIT_LEN];
+pub(crate) type Commit = [u8; COMMIT_LEN];
 
 /// An exchange that has only just begun.
 pub struct Exchange {

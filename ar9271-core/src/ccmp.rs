@@ -18,17 +18,28 @@ pub const OVERHEAD: usize = HEADER_LEN + MIC_LEN;
 const EXTENDED_IV: u8 = 0x20;
 const PN_MAX: u64 = (1 << 48) - 1;
 
-/// Length of a data frame's 802.11 header.
+/// Number of `RxKey`'s counter for management frames.
+const MANAGEMENT: usize = 16;
+
+fn is_management(header: &[u8]) -> bool {
+    header[0] & 0x0c == 0
+}
+
+fn has_quality(header: &[u8]) -> bool {
+    header[0] & 0x8c == 0x88
+}
+
+/// Length of a data or management frame's 802.11 header.
 pub fn header_len(frame: &[u8]) -> Option<usize> {
-    let [fc0, fc1, ..] = *frame else { return None };
+    let [_, fc1, ..] = *frame else { return None };
     let four_addresses = if fc1 & 0x03 == 0x03 { 6 } else { 0 };
-    let qos = if fc0 & 0x80 != 0 { 2 } else { 0 };
+    let qos = if has_quality(frame) { 2 } else { 0 };
     let len = 24 + four_addresses + qos;
     (frame.len() >= len).then_some(len)
 }
 
 pub fn tid(header: &[u8]) -> u8 {
-    if header[0] & 0x80 != 0 {
+    if has_quality(header) {
         header[header.len() - 2] & 0x0f
     } else {
         0
@@ -37,7 +48,11 @@ pub fn tid(header: &[u8]) -> u8 {
 
 fn nonce(header: &[u8], pn: u64) -> [u8; 13] {
     let mut n = [0; 13];
-    n[0] = tid(header);
+    n[0] = if is_management(header) {
+        0x10
+    } else {
+        tid(header)
+    };
     n[1..7].copy_from_slice(&header[10..16]);
     n[7..].copy_from_slice(&pn.to_be_bytes()[2..]);
     n
@@ -46,12 +61,14 @@ fn nonce(header: &[u8], pn: u64) -> [u8; 13] {
 /// The header with everything masked that may change on the way.
 fn additional_data(header: &[u8]) -> Vec<u8> {
     let mut a = header.to_vec();
-    a[0] &= !0x70;
+    if !is_management(header) {
+        a[0] &= !0x70;
+    }
     a[1] = a[1] & !0x38 | 0x40;
     a.drain(2..4);
     a[20] &= 0x0f;
     a[21] = 0;
-    if header[0] & 0x80 != 0 {
+    if has_quality(header) {
         let at = a.len() - 2;
         a[at] &= 0x0f;
         a[at + 1] = 0;
@@ -122,8 +139,8 @@ pub fn key_id(frame: &[u8], header_len: usize) -> Option<u8> {
 
 pub struct RxKey {
     key: Key<KEY_LEN>,
-    /// Highest packet number accepted, per TID.
-    last: [u64; 16],
+    /// Highest packet number accepted, per TID, then in management frames.
+    last: [u64; MANAGEMENT + 1],
     first: u64,
     highest: u64,
     opened: u64,
@@ -134,7 +151,7 @@ impl RxKey {
     pub fn new(key: Key<KEY_LEN>, sequence: u64) -> Self {
         RxKey {
             key,
-            last: [sequence; 16],
+            last: [sequence; MANAGEMENT + 1],
             first: sequence,
             highest: sequence,
             opened: 0,
@@ -160,7 +177,12 @@ impl RxKey {
             return Err(CcmpError::Malformed);
         }
         let pn = u64::from_le_bytes([rest[0], rest[1], rest[4], rest[5], rest[6], rest[7], 0, 0]);
-        let last = &mut self.last[usize::from(tid(header))];
+        let counter = if is_management(header) {
+            MANAGEMENT
+        } else {
+            usize::from(tid(header))
+        };
+        let last = &mut self.last[counter];
         if pn <= *last {
             return Err(CcmpError::Replay);
         }
@@ -209,6 +231,26 @@ mod tests {
         let mut rx = RxKey::new(key.into(), 0);
         assert_eq!(rx.open(&sealed, 24).unwrap(), plain);
         assert_eq!(rx.open(&sealed, 24), Err(CcmpError::Replay));
+    }
+
+    /// Input of IEEE 802.11-2012, M.9.2; the result from Python's
+    /// `cryptography`.
+    #[test]
+    fn management_frame() {
+        let key: [u8; 16] = hex("66ed21042f9f26d7115706e40414cf2e").try_into().unwrap();
+        let header = hex("c00000000200000001000200000000000200000000006000");
+        let sealed = TxKey::new(key.into(), 0).protect(&header, &[2, 0]).unwrap();
+        assert_eq!(sealed[1], 0x40);
+        assert_eq!(sealed[32..], hex("1d07cafd0409bb8bafef"));
+        let mut rx = RxKey::new(key.into(), 0);
+        assert_eq!(rx.open(&sealed, 24).unwrap(), [2, 0]);
+        assert_eq!(rx.open(&sealed, 24), Err(CcmpError::Replay));
+        // Another kind of frame with the same content.
+        for kind in [0xa0, 0xd0, 0x08, 0x88] {
+            let mut bad = sealed.clone();
+            bad[0] = kind;
+            assert!(RxKey::new(key.into(), 0).open(&bad, 24).is_err());
+        }
     }
 
     #[test]
