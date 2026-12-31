@@ -2,9 +2,12 @@
 //!
 //! launchd starts `ar9271 daemon` as root. That process keeps the interface
 //! and starts the driver as `nobody`, which is the part that handles what
-//! comes over the air. The network's key is in the System keychain, which
-//! only root can read. It is the key derived from the password, not the
-//! password itself.
+//! comes over the air. The network's key is in a file that only root can
+//! read. It is the key derived from the password, not the password itself.
+//!
+//! The System keychain would be worse: an entry that a service can use
+//! without a question on the screen has to trust the `security` program, and
+//! then any user can read it with that program.
 
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, Write};
@@ -31,9 +34,7 @@ const DIRECTORY: &str = "/Library/PrivilegedHelperTools";
 const PROGRAM: &str = "/Library/PrivilegedHelperTools/ar9271";
 const PLIST: &str = "/Library/LaunchDaemons/io.github.ar9271.plist";
 const LOG: &str = "/Library/Logs/ar9271.log";
-const KEYCHAIN: &str = "/Library/Keychains/System.keychain";
-const ITEM: &str = "ar9271";
-const SECURITY: &str = "/usr/bin/security";
+const KEY: &str = "/Library/Application Support/ar9271.key";
 const LAUNCHCTL: &str = "/bin/launchctl";
 
 /// The `nobody` user and group.
@@ -165,7 +166,7 @@ fn check(secret: &[u8]) -> io::Result<()> {
 }
 
 fn set_up(secret: &[u8]) -> io::Result<()> {
-    store(secret)?;
+    write(KEY, 0o600, secret)?;
     // Only root can write there, so nobody else can replace what root runs.
     if !Path::new(DIRECTORY).exists() {
         fs::create_dir(DIRECTORY)?;
@@ -184,10 +185,9 @@ fn remove() {
     while system(LAUNCHCTL, &["print", TARGET]).is_ok() && Instant::now() < deadline {
         sleep(Duration::from_millis(200));
     }
-    for file in [PLIST, PROGRAM, LOG] {
+    for file in [PLIST, PROGRAM, KEY, LOG] {
         let _ = fs::remove_file(file);
     }
-    let _ = system(SECURITY, &["delete-generic-password", "-s", ITEM, KEYCHAIN]);
 }
 
 /// Replaces a file as a whole.
@@ -238,42 +238,10 @@ fn plist() -> String {
     )
 }
 
-fn store(secret: &[u8]) -> io::Result<()> {
-    let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
-    // Over its input, as anybody can read the arguments of a process.
-    let mut child = Command::new(SECURITY)
-        .arg("-i")
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()?;
-    if let Some(mut input) = child.stdin.take() {
-        writeln!(
-            input,
-            "add-generic-password -U -a {ITEM} -s {ITEM} -w {hex} {KEYCHAIN}"
-        )?;
-    }
-    child.wait()?;
-    match load() {
-        Ok(stored) if stored == secret => Ok(()),
-        _ => Err(io::Error::other("anahtar, Anahtar Zinciri'ne yazılamadı")),
-    }
-}
-
 fn load() -> io::Result<Vec<u8>> {
-    let args = ["find-generic-password", "-s", ITEM, "-w", KEYCHAIN];
-    let secret = from_hex(system(SECURITY, &args)?.trim()).ok_or(io::ErrorKind::InvalidData)?;
+    let secret = fs::read(KEY)?;
     check(&secret)?;
     Ok(secret)
-}
-
-fn from_hex(text: &str) -> Option<Vec<u8>> {
-    let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
-    let (pairs, rest) = text.as_bytes().as_chunks::<2>();
-    let bytes = pairs
-        .iter()
-        .map(|[h, l]| Some(digit(*h)? << 4 | digit(*l)?));
-    bytes.collect::<Option<_>>().filter(|_| rest.is_empty())
 }
 
 /// What launchd runs.
@@ -360,14 +328,6 @@ impl Drop for Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn hex() {
-        assert_eq!(from_hex("00ff1A"), Some(vec![0, 255, 26]));
-        for bad in ["0", "0g", "+1", "é"] {
-            assert_eq!(from_hex(bad), None);
-        }
-    }
 
     #[test]
     fn secrets() {

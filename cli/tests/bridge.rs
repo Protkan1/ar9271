@@ -345,10 +345,10 @@ fn the_service_comes_and_goes() {
     wait_for("log", || log().contains("Adaptör takılı değil"));
     println!("{}", log());
     // Not for ordinary users.
-    let find = ["find-generic-password", "-s", "ar9271", "-w"];
-    let key = "a5a5a5a5";
-    let args = [&find[..], &["/Library/Keychains/System.keychain"]].concat();
-    assert!(!output("/usr/bin/security", &args).contains(key));
+    let key = "/Library/Application Support/ar9271.key";
+    assert!(Path::new(key).exists());
+    let denied = std::fs::read(key).unwrap_err();
+    assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
     println!(
         "{}",
         output("/bin/ls", &["-le", "/Library/PrivilegedHelperTools"])
@@ -359,6 +359,5 @@ fn the_service_comes_and_goes() {
     assert!(!processes().contains("Tools/ar9271"));
     assert!(!Path::new("/Library/PrivilegedHelperTools/ar9271").exists());
     assert!(!Path::new("/Library/LaunchDaemons/io.github.ar9271.plist").exists());
-    let args = [&["/usr/bin/security"], &args[..]].concat();
-    assert!(!output("/usr/bin/sudo", &args).contains(key));
+    assert!(!Path::new(key).exists());
 }
