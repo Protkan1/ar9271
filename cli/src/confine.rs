@@ -17,7 +17,8 @@ const PROFILE: &CStr = c"(version 1)
 (deny network*)
 (deny process-fork)
 (deny process-exec*)
-(deny signal (target others))
+(deny signal)
+(allow signal (target self))
 (deny file-write*)
 (deny file-read* (subpath \"/Users\") (subpath \"/Volumes\")
     (subpath \"/private/tmp\") (subpath \"/private/var/folders\"))
@@ -61,8 +62,8 @@ pub fn check() -> ExitCode {
             ("network", TcpListener::bind("127.0.0.1:0").is_ok()),
             (
                 "signal",
-                // SAFETY: signal 0 only asks whether it would be allowed.
-                unsafe { libc::kill(other.id() as libc::pid_t, 0) } == 0,
+                // SAFETY: means nothing to a process that runs.
+                unsafe { libc::kill(other.id() as libc::pid_t, libc::SIGCONT) } == 0,
             ),
             ("program", Command::new("/usr/bin/true").status().is_ok()),
         ]
