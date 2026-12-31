@@ -48,30 +48,49 @@ pub fn read_frame(from: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(frame))
 }
 
+/// Runs `program` as root, connected to the returned stream. `sudo` asks for
+/// the password.
+pub fn as_root(program: &Path, args: &[&str]) -> io::Result<(Child, UnixStream)> {
+    let (ours, theirs) = UnixStream::pair()?;
+    let child = Command::new("/usr/bin/sudo")
+        .args(["-p", "Mac'in açılış parolası (yazarken görünmez): ", "--"])
+        .arg(program)
+        .args(args)
+        // The command is gone after this statement, and with it our copy of
+        // the other end, which would hide its closing.
+        .stdin(Stdio::from(OwnedFd::from(theirs)))
+        .spawn()?;
+    Ok((child, ours))
+}
+
 /// The driver's end of the bridge. Dropping it removes the interface.
 pub struct Bridge {
-    helper: Child,
+    helper: Option<Child>,
     stream: Option<UnixStream>,
     frames: Receiver<Vec<u8>>,
 }
 
 impl Bridge {
-    /// Starts `program` as the helper; `sudo` asks for the password. Returns
-    /// `None` if the helper gave up, which it has explained by then.
+    /// Starts `program` as the helper. Returns `None` if the helper gave up,
+    /// which it has explained by then.
     pub fn start(program: &Path, mac: [u8; 6]) -> io::Result<Option<Bridge>> {
-        let (mut stream, theirs) = UnixStream::pair()?;
         let mac = mac.map(|b| format!("{b:02x}")).join(":");
-        let mut command = Command::new("/usr/bin/sudo");
-        command
-            .args(["-p", "Mac'in açılış parolası (yazarken görünmez): ", "--"])
-            .arg(program)
-            .args(["bridge", &mac])
-            .stdin(Stdio::from(OwnedFd::from(theirs)));
-        let mut helper = command.spawn()?;
-        // Holds the other end's descriptor, which would hide its closing.
-        drop(command);
+        let (mut helper, stream) = as_root(program, &["bridge", &mac])?;
+        match Self::over(stream)? {
+            Some(mut bridge) => {
+                bridge.helper = Some(helper);
+                Ok(Some(bridge))
+            }
+            None => {
+                helper.wait()?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Waits for the helper at the other end to be ready.
+    pub fn over(mut stream: UnixStream) -> io::Result<Option<Bridge>> {
         if read_frame(&mut stream)?.is_none() {
-            helper.wait()?;
             return Ok(None);
         }
         stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
@@ -89,7 +108,7 @@ impl Bridge {
             }
         });
         Ok(Some(Bridge {
-            helper,
+            helper: None,
             stream: Some(stream),
             frames,
         }))
@@ -128,7 +147,9 @@ impl Drop for Bridge {
             // The reading thread has a copy, so closing ours is not enough.
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
-        let _ = self.helper.wait();
+        if let Some(helper) = &mut self.helper {
+            let _ = helper.wait();
+        }
     }
 }
 

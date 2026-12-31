@@ -10,10 +10,13 @@
 use std::ffi::c_ulong;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write, stdin};
+use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
-use std::process::{Child, Command, ExitCode, Stdio};
-use std::thread::{self, sleep};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::bridge::{MAX_FRAME, MIN_FRAME, read_frame, write_frame};
@@ -24,6 +27,7 @@ const DRIVER: &str = "feth9272";
 
 const IFCONFIG: &str = "/sbin/ifconfig";
 const IPCONFIG: &str = "/usr/sbin/ipconfig";
+const NETWORKSETUP: &str = "/usr/sbin/networksetup";
 const SCUTIL: &str = "/usr/sbin/scutil";
 const ADDRESS_TIMEOUT: Duration = Duration::from_secs(30);
 const ADDRESS_POLL: Duration = Duration::from_millis(250);
@@ -36,11 +40,12 @@ const BIOCIMMEDIATE: c_ulong = 0x8004_4270;
 const BIOCSHDRCMPLT: c_ulong = 0x8004_4275;
 const BIOCSSEESENT: c_ulong = 0x8004_4277;
 const BPF_DEVICES: u32 = 256;
-const BPF_BUFFER: u32 = 0x8_0000;
+/// About 40 full frames. More would only make them wait longer when the
+/// radio is slower than the program that sends.
+const BPF_BUFFER: u32 = 0x1_0000;
 
 pub fn run(mac: &str) -> ExitCode {
-    // SAFETY: no preconditions.
-    if unsafe { libc::geteuid() } != 0 {
+    if !is_root() {
         println!("HATA: bu komutu \"ar9271 connect\" kendisi çalıştırır");
         return ExitCode::from(2);
     }
@@ -50,7 +55,10 @@ pub fn run(mac: &str) -> ExitCode {
         // SAFETY: ignoring a signal installs no handler.
         unsafe { libc::signal(signal, libc::SIG_IGN) };
     }
-    match bridge(mac) {
+    let result = parse_mac(mac)
+        .ok_or_else(|| io::Error::other("geçersiz MAC adresi"))
+        .and_then(|mac| relay(from_stdin()?, &mac));
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             println!("HATA: ağ arabirimi: {e}");
@@ -59,14 +67,23 @@ pub fn run(mac: &str) -> ExitCode {
     }
 }
 
-fn bridge(mac: &str) -> io::Result<()> {
-    let mac = parse_mac(mac).ok_or_else(|| io::Error::other("geçersiz MAC adresi"))?;
-    let mut driver = UnixStream::from(stdin().as_fd().try_clone_to_owned()?);
-    driver
-        .peer_addr()
-        .map_err(|_| io::Error::other("sürücüye bağlı değil"))?;
+pub fn is_root() -> bool {
+    // SAFETY: no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
 
-    let _pair = Pair::create(&mac)?;
+/// The stream that whoever started this program gave it as its input.
+pub fn from_stdin() -> io::Result<UnixStream> {
+    let stream = UnixStream::from(stdin().as_fd().try_clone_to_owned()?);
+    match stream.peer_addr() {
+        Ok(_) => Ok(stream),
+        Err(_) => Err(io::Error::other("bu komut elle çalıştırılmaz")),
+    }
+}
+
+/// Sets the interface up and moves frames until the driver is gone.
+pub fn relay(mut driver: UnixStream, mac: &str) -> io::Result<()> {
+    let _pair = Pair::create(mac)?;
     let mut tap = Tap::open(DRIVER)?;
 
     let mut to_driver = driver.try_clone()?;
@@ -93,10 +110,14 @@ fn bridge(mac: &str) -> io::Result<()> {
     });
 
     let mut network = None;
-    while let Ok(Some(frame)) = read_frame(&mut driver) {
+    let result = loop {
+        let frame = match read_frame(&mut driver) {
+            Ok(Some(frame)) => frame,
+            Ok(None) | Err(_) => break Ok(()),
+        };
         if frame.is_empty() {
             if network.is_none() {
-                network = Some(thread::spawn(configure));
+                network = Some((QuietCard::new(), Configuration::start()));
             }
             continue;
         }
@@ -104,14 +125,16 @@ fn bridge(mac: &str) -> io::Result<()> {
         if let Err(e) = tap.device.write(&frame)
             && !matches!(e.raw_os_error(), Some(libc::ENOBUFS | libc::EAGAIN))
         {
-            return Err(e);
+            break Err(e);
         }
-    }
-    Ok(())
+    };
+    // The other thread still has a copy.
+    let _ = driver.shutdown(Shutdown::Both);
+    result
 }
 
 /// Canonical form of a unicast address, fit for a command line.
-fn parse_mac(text: &str) -> Option<String> {
+pub fn parse_mac(text: &str) -> Option<String> {
     let bytes: Vec<u8> = text
         .split(':')
         .map(|part| {
@@ -128,7 +151,7 @@ fn parse_mac(text: &str) -> Option<String> {
 }
 
 /// Output of a system program that must succeed.
-fn system(program: &str, args: &[&str]) -> io::Result<String> {
+pub fn system(program: &str, args: &[&str]) -> io::Result<String> {
     let output = Command::new(program)
         .args(args)
         .env_clear()
@@ -146,7 +169,7 @@ fn system(program: &str, args: &[&str]) -> io::Result<String> {
 }
 
 /// The two interfaces. Dropping it removes them.
-struct Pair;
+pub struct Pair;
 
 impl Pair {
     fn create(mac: &str) -> io::Result<Self> {
@@ -162,7 +185,7 @@ impl Pair {
         Ok(pair)
     }
 
-    fn destroy() {
+    pub fn destroy() {
         // Fails if they do not exist, which is the usual case at the start.
         let _ = system(IPCONFIG, &["set", HOST, "NONE"]);
         for name in [HOST, DRIVER] {
@@ -175,6 +198,55 @@ impl Drop for Pair {
     fn drop(&mut self) {
         Self::destroy();
     }
+}
+
+/// The Mac's own Wi-Fi card, switched off. So close to the adapter, and on
+/// the same channel, it makes the adapter deaf for seconds at a time.
+/// Dropping this switches it on again.
+struct QuietCard {
+    devices: Vec<String>,
+}
+
+impl QuietCard {
+    fn new() -> Self {
+        let ports = system(NETWORKSETUP, &["-listallhardwareports"]).unwrap_or_default();
+        let devices: Vec<_> = wifi_devices(&ports)
+            .filter(|device| {
+                system(NETWORKSETUP, &["-getairportpower", device])
+                    .is_ok_and(|answer| answer.trim_end().ends_with(": On"))
+                    && system(NETWORKSETUP, &["-setairportpower", device, "off"]).is_ok()
+            })
+            .map(str::to_owned)
+            .collect();
+        if !devices.is_empty() {
+            println!(
+                "Mac'in kendi Wi-Fi kartı kapatıldı, çünkü adaptörü bastırıyor. \
+                 Bağlantı bitince geri açılacak."
+            );
+        }
+        QuietCard { devices }
+    }
+}
+
+impl Drop for QuietCard {
+    fn drop(&mut self) {
+        for device in &self.devices {
+            if let Err(e) = system(NETWORKSETUP, &["-setairportpower", device, "on"]) {
+                println!("Mac'in kendi Wi-Fi kartı geri açılamadı: {e}");
+            }
+        }
+    }
+}
+
+/// From lines like `Hardware Port: Wi-Fi`, then `Device: en1`.
+fn wifi_devices(ports: &str) -> impl Iterator<Item = &str> {
+    let mut wifi = false;
+    ports.lines().filter_map(move |line| {
+        if let Some(name) = line.strip_prefix("Hardware Port: ") {
+            wifi = matches!(name, "Wi-Fi" | "AirPort");
+        }
+        line.strip_prefix("Device: ").filter(|_| wifi)
+    })
 }
 
 /// Raw access to one interface.
@@ -252,26 +324,46 @@ fn packets(mut data: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-/// Has macOS ask for an address, and prefers this network over others.
-/// Returns the process that keeps up the preference while it lives.
-fn configure() -> Option<Child> {
-    match try_configure() {
-        Ok((address, preference)) => {
-            println!("İNTERNET HAZIR: Safari ve diğer uygulamalar artık bu adaptörü kullanıyor.");
-            println!("  Arabirim {HOST}, adres {address}");
-            Some(preference)
-        }
-        Err(e) => {
-            println!("HATA: macOS ağ ayarı: {e}");
-            None
+/// Has macOS ask for an address, and prefers this network over others while
+/// it lives.
+struct Configuration {
+    cancelled: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Configuration {
+    fn start() -> Self {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let thread = thread::spawn(move || {
+            if let Err(e) = configure(&flag) {
+                println!("HATA: macOS ağ ayarı: {e}");
+            }
+        });
+        Configuration {
+            cancelled,
+            thread: Some(thread),
         }
     }
 }
 
-fn try_configure() -> io::Result<(String, Child)> {
+impl Drop for Configuration {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
+fn configure(cancelled: &AtomicBool) -> io::Result<()> {
     system(IPCONFIG, &["set", HOST, "DHCP"])?;
     let mut deadline = Some(Instant::now() + ADDRESS_TIMEOUT);
     let (service, address) = loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         if let Some(found) = service()? {
             break found;
         }
@@ -279,25 +371,31 @@ fn try_configure() -> io::Result<(String, Child)> {
             println!("Modem hâlâ adres vermedi, beklemeye devam ediliyor.");
             deadline = None;
         }
-        sleep(ADDRESS_POLL);
+        thread::park_timeout(ADDRESS_POLL);
     };
-    // Without this macOS would stay with the built-in card. The entry is
+    // Without this macOS would stay with another card. The entry is
     // temporary: it goes away together with `scutil`, whose input closes
-    // when this process ends.
+    // here, or when this process ends in any other way.
     let mut scutil = Command::new(SCUTIL)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()?;
-    let script = format!(
+    let mut input = scutil.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    let result = write!(
+        input,
         "d.init\nd.add PrimaryRank First\nadd State:/Network/Service/{service} temporary\n"
     );
-    scutil
-        .stdin
-        .as_mut()
-        .ok_or(io::ErrorKind::BrokenPipe)?
-        .write_all(script.as_bytes())?;
-    Ok((address, scutil))
+    if result.is_ok() {
+        println!("İNTERNET HAZIR: Safari ve diğer uygulamalar artık bu adaptörü kullanıyor.");
+        println!("  Arabirim {HOST}, adres {address}");
+        while !cancelled.load(Ordering::Relaxed) {
+            thread::park();
+        }
+    }
+    drop(input);
+    scutil.wait()?;
+    result
 }
 
 fn scutil(command: &str) -> io::Result<String> {
@@ -369,6 +467,15 @@ mod tests {
         ] {
             assert_eq!(parse_mac(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn hardware_ports() {
+        let ports = "\nHardware Port: Ethernet\nDevice: en0\nEthernet Address: 02:00:00:00:00:01\n\n\
+                     Hardware Port: Wi-Fi\nDevice: en1\nEthernet Address: 02:00:00:00:00:02\n\n\
+                     Hardware Port: Thunderbolt Bridge\nDevice: bridge0\n";
+        assert_eq!(wifi_devices(ports).collect::<Vec<_>>(), ["en1"]);
+        assert_eq!(wifi_devices("").count(), 0);
     }
 
     fn captured(frame: &[u8], original: u32) -> Vec<u8> {
