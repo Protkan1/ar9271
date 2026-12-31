@@ -258,6 +258,12 @@ impl<T: Transport> Chip<T> {
         })
     }
 
+    /// Whether a frame can be sent without waiting for earlier ones.
+    pub(crate) fn has_room(&mut self) -> Result<bool, Error> {
+        self.poll_events(Instant::now())?;
+        Ok(self.tx.pending.len() < MAX_IN_FLIGHT)
+    }
+
     /// The firmware's own transmit statistics, as it sends them.
     pub(crate) fn transmit_statistics(&mut self) -> Result<Vec<u32>, Error> {
         let body = self.command(WMI_TX_STATS, &[], "transmit statistics")?;

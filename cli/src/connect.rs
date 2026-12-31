@@ -255,12 +255,20 @@ fn serve(
     let mut last_restart = Instant::now();
     while !stopped() {
         if station.silence() > SILENCE && last_restart.elapsed() > SILENCE {
+            println!(
+                "Modem {} ms duyulmadı, telsiz yeniden başlatılıyor.",
+                station.silence().as_millis()
+            );
             station
                 .restart_radio(eeprom, frequency)
                 .map_err(Lost::Network)?;
             last_restart = Instant::now();
         }
         for _ in 0..BATCH {
+            // Listening goes on while earlier frames are on their way.
+            if !station.has_room().map_err(Lost::Network)? {
+                break;
+            }
             let Some(frame) = bridge.next().map_err(Lost::Bridge)? else {
                 break;
             };

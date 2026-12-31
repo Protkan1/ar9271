@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use crate::ccmp::{self, CcmpError, RxKey, TxKey};
@@ -400,8 +401,12 @@ impl<T: Transport> Station<T> {
             "transmit statistics {:x?}",
             self.chip.transmit_statistics()?
         );
-        let registers = self.chip.dump_receiver()?;
-        log::warn!("{registers:x?}");
+        // Twice, as some of them count: how busy the air is, for example.
+        for _ in 0..2 {
+            let registers = self.chip.dump_receiver()?;
+            log::warn!("{registers:x?}");
+            sleep(Duration::from_millis(20));
+        }
         Ok(())
     }
 
@@ -845,6 +850,12 @@ impl<T: Transport> Station<T> {
             }
         }
         Ok(())
+    }
+
+    /// Whether `send` would not have to wait. Nothing is received while it
+    /// does, so callers with much to send should ask first.
+    pub fn has_room(&mut self) -> Result<bool, StationError> {
+        Ok(self.chip.has_room()?)
     }
 
     /// Sends an Ethernet frame, encrypted.
