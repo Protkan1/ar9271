@@ -124,7 +124,7 @@ impl Device for Queues {
 }
 
 /// A router that serves a file to anyone who asks any address.
-fn router(mut bridge: Bridge, stop: Arc<AtomicBool>) {
+fn router(mut bridge: Bridge, stop: Arc<AtomicBool>, mute: Arc<AtomicBool>) {
     let mut queues = Queues::default();
     let config = Config::new(EthernetAddress(ROUTER_MAC).into());
     let mut iface = Interface::new(config, &mut queues, Time::now());
@@ -152,6 +152,7 @@ fn router(mut bridge: Bridge, stop: Arc<AtomicBool>) {
                 continue;
             }
             match dhcp(&frame) {
+                Some(_) if mute.load(Ordering::Relaxed) => {}
                 Some(answer) => bridge.send(&answer).unwrap(),
                 None => queues.incoming.push_back(frame),
             }
@@ -223,9 +224,10 @@ fn macos_uses_the_bridge() {
             .expect("no helper");
         bridge.tell(Kind::Up, &[]).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
+        let mute = Arc::new(AtomicBool::new(false));
         let network = {
-            let stop = stop.clone();
-            thread::spawn(move || router(bridge, stop))
+            let (stop, mute) = (stop.clone(), mute.clone());
+            thread::spawn(move || router(bridge, stop, mute))
         };
         let started = Instant::now();
         wait_for("route", || default_route().ends_with("feth9271"));
@@ -253,18 +255,34 @@ fn macos_uses_the_bridge() {
         wait_for("route again", || default_route().ends_with("feth9271"));
 
         // As it does during startup.
-        for name in ["feth9271", "feth9272"] {
-            output("/usr/bin/sudo", &["/sbin/ifconfig", name, "down"]);
-        }
-        output(
-            "/usr/bin/sudo",
-            &["/usr/sbin/ipconfig", "set", "feth9271", "NONE"],
-        );
+        let take_away = || {
+            for name in ["feth9271", "feth9272"] {
+                output("/usr/bin/sudo", &["/sbin/ifconfig", name, "down"]);
+            }
+            let args = ["/usr/sbin/ipconfig", "set", "feth9271", "NONE"];
+            output("/usr/bin/sudo", &args);
+        };
+        take_away();
         wait_for("second loss", || !default_route().ends_with("feth9271"));
         println!("{}", output("/sbin/ifconfig", &["feth9271"]));
         wait_for("route once more", || default_route().ends_with("feth9271"));
         let ping = output("/sbin/ping", &["-c", "5", "-i", "0.2", "10.92.71.1"]);
         assert!(ping.contains(" 0.0% packet loss"), "{ping}");
+
+        // And while an address is still awaited.
+        mute.store(true, Ordering::Relaxed);
+        take_away();
+        wait_for("third loss", || !default_route().ends_with("feth9271"));
+        let address = || output("/usr/sbin/ipconfig", &["getifaddr", "feth9271"]);
+        sleep(Duration::from_secs(15));
+        assert!(!address().contains("10.92.71.50"));
+        take_away();
+        mute.store(false, Ordering::Relaxed);
+        let started = Instant::now();
+        wait_for("route after silence", || {
+            default_route().ends_with("feth9271") && address().contains("10.92.71.50")
+        });
+        println!("back after {:?}", started.elapsed());
 
         stop.store(true, Ordering::Relaxed);
         network.join().unwrap();
