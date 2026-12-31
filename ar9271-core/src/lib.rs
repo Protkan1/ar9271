@@ -10,6 +10,7 @@ pub mod radio;
 mod regs;
 mod reorder;
 pub mod rx;
+pub mod sae;
 pub mod station;
 mod tables;
 pub mod tx;

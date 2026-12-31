@@ -13,5 +13,7 @@ aes-kw = "0.2"
 ccm = "0.5"
 getrandom = "0.3"
 hmac = "0.12"
+p256 = { version = "0.13", default-features = false, features = ["arithmetic", "hash2curve"] }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 sha1 = "0.10"
+sha2 = "0.10"
