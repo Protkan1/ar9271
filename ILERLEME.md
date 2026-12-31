@@ -36,6 +36,9 @@
     - Yönetim çerçeveleri korumalı: sahte "bağlantıyı kes" yok sayılıyor. "Sizi tanımıyorum" gelirse erişim noktasına korumalı soru soruluyor (SA Query), cevap yoksa yeniden bağlanılıyor.
     - WPA3 ile kaydedilen ağa WPA2 ya da şifresiz bağlanılmıyor, ağ ikisini birden sunsa bile. WPA2 ile kaydedilmiş karma ağlar yeniden eklenene kadar WPA2 kalıyor.
     - WPA3 parolanın kendisini gerektiriyor; yalnızca root'un okuyabildiği ayrı bir dosyada duruyor (`ar9271.passwords`), önceki sürümler ağ dosyasını okumaya devam edebiliyor.
+  - IPv6 (0.6.0, gerçek macOS'ta sahte modemle geçti: adres, varsayılan yol, 60 MB indirme; donanımda henüz denenmedi):
+    - IPv4 hazır olduktan sonra `AUTOMATIC-V6` ile açılıyor; olmazsa IPv4 etkilenmiyor. Yalnızca IPv6 veren ağlar desteklenmiyor.
+    - IPv6'da NAT yok: modem süzmüyorsa Mac'e dışarıdan doğrudan ulaşılabilir. Port taraması IPv6 adresini de kapsamalı.
   - Bilinen kalan riskler: güncellemenin güvenliği GitHub hesabına bağlı (HTTPS ve SHA-256 var, ayrı bir imza yok). Kullanıcı hesabında çalışan kötü bir program `sudo` parolasını her programda olduğu gibi burada da kandırarak alabilir. Sürücü, bağlanacağı ağı seçebilmek için kayıtlı ağların anahtarlarının hepsini alıyor.
 - **Aşama 7: geçti (31.12.2026).** Mac yeniden başlayınca kendiliğinden bağlanıyor. `ar9271 install` ve `ar9271 uninstall`.
   - Komutlar: `scan`, `connect`, `disconnect`, `status`, `forget`. Hizmetle yalnızca yöneticilerin açabildiği bir soket üzerinden konuşuyorlar. Birden çok ağ kaydedilebiliyor. Bağlıyken tarama bağlantıyı koparmadan yapılıyor (donanımda henüz denenmedi).
@@ -53,7 +56,7 @@
   - Gecikme: modem 4 ms, 1.1.1.1 66 ms.
   - 1 saniye sessizlikte telsiz, ağdan ayrılmadan yeniden başlatılıyor. Sorun anında sayaçlar ve registerlar günlüğe yazılıyor.
   - Bağlantı koparsa kendisi yeniden bağlanıyor.
-  - Eksik: IPv6 açılmıyor. `ipconfig set` Apple'ın yalnızca deneme için önerdiği bir komut.
+  - `ipconfig set` Apple'ın yalnızca deneme için önerdiği bir komut.
 - `-v` günlüğü artık ekrana değil, bulunulan klasördeki `ar9271.log` dosyasına yazıyor.
 
 ## Aşama 3 nasıl doğrulandı

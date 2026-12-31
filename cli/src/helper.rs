@@ -227,6 +227,7 @@ impl Pair {
 
     pub fn destroy() {
         // Fails if they do not exist, which is the usual case at the start.
+        let _ = system(IPCONFIG, &["set", HOST, "NONE-V6"]);
         let _ = system(IPCONFIG, &["set", HOST, "NONE"]);
         for name in [HOST, DRIVER] {
             let _ = system(IFCONFIG, &[name, "destroy"]);
@@ -435,7 +436,7 @@ fn configure_once(cancelled: &AtomicBool, announced: &mut bool) -> io::Result<bo
     system(IPCONFIG, &["set", HOST, "DHCP"])?;
     let deadline = Instant::now() + ADDRESS_ATTEMPT;
     let (service, address) = loop {
-        if let Some(found) = service()? {
+        if let Some(found) = service(Family::V4)? {
             break found;
         }
         if cancelled() || Instant::now() >= deadline {
@@ -449,10 +450,22 @@ fn configure_once(cancelled: &AtomicBool, announced: &mut bool) -> io::Result<bo
         println!("  Arabirim {HOST}, adres {address}");
         *announced = true;
     }
+    // Besides the first, which must not suffer if this goes wrong. Many
+    // networks have none.
+    if let Err(e) = system(IPCONFIG, &["set", HOST, "AUTOMATIC-V6"]) {
+        println!("IPv6 açılamadı: {e}");
+    }
+    let mut preference_v6 = None;
     // macOS may set its networks up again, as it does while it starts.
     let mut misses = 0;
     while misses < MISSES && !cancelled() {
         thread::park_timeout(WATCH_INTERVAL);
+        if preference_v6.is_none()
+            && let Some((id, _)) = self::service(Family::V6)?
+        {
+            preference_v6 = Some(Preference::new(&id)?);
+            println!("IPv6 da hazır.");
+        }
         misses = if is_primary()? { 0 } else { misses + 1 };
     }
     if !cancelled() {
@@ -471,7 +484,7 @@ fn is_primary() -> io::Result<bool> {
 
 /// For the log: what is left of the network's setting.
 fn state(id: &str) -> io::Result<String> {
-    let known = service()?.is_some_and(|(found, _)| found == id);
+    let known = service(Family::V4)?.is_some_and(|(found, _)| found == id);
     let interface = system(IFCONFIG, &[HOST])?;
     let flags = interface.lines().next().unwrap_or_default().trim();
     Ok(format!("servis duruyor: {known}, {flags}"))
@@ -519,13 +532,38 @@ fn scutil(command: &str) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&child.wait_with_output()?.stdout).into_owned())
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Family {
+    V4,
+    V6,
+}
+
+impl Family {
+    fn name(self) -> &'static str {
+        match self {
+            Family::V4 => "IPv4",
+            Family::V6 => "IPv6",
+        }
+    }
+
+    /// Whether it is one that a network gave us. macOS makes addresses up
+    /// that only reach the neighbours.
+    fn is_real(self, address: &str) -> bool {
+        match self {
+            Family::V4 => !address.starts_with("169.254."),
+            Family::V6 => !address.to_ascii_lowercase().starts_with("fe80:"),
+        }
+    }
+}
+
 /// Identifier and address of our interface's network service, once it has a
 /// real address.
-fn service() -> io::Result<Option<(String, String)>> {
-    let list = scutil("list State:/Network/Service/[^/]+/IPv4")?;
-    for id in list.lines().filter_map(service_id) {
-        let shown = scutil(&format!("show State:/Network/Service/{id}/IPv4"))?;
-        if let Some(address) = service_address(&shown) {
+fn service(family: Family) -> io::Result<Option<(String, String)>> {
+    let name = family.name();
+    let list = scutil(&format!("list State:/Network/Service/[^/]+/{name}"))?;
+    for id in list.lines().filter_map(|line| service_id(line, name)) {
+        let shown = scutil(&format!("show State:/Network/Service/{id}/{name}"))?;
+        if let Some(address) = service_address(&shown, family) {
             return Ok(Some((id.to_owned(), address.to_owned())));
         }
     }
@@ -533,14 +571,14 @@ fn service() -> io::Result<Option<(String, String)>> {
 }
 
 /// From a line like `subKey [0] = State:/Network/Service/ID/IPv4`.
-fn service_id(line: &str) -> Option<&str> {
+fn service_id<'a>(line: &'a str, family: &str) -> Option<&'a str> {
     let (_, rest) = line.split_once("State:/Network/Service/")?;
-    let id = rest.strip_suffix("/IPv4")?;
+    let id = rest.strip_suffix(family)?.strip_suffix('/')?;
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_.".contains(&b);
     (!id.is_empty() && id.bytes().all(plain)).then_some(id)
 }
 
-fn service_address(shown: &str) -> Option<&str> {
+fn service_address(shown: &str, family: Family) -> Option<&str> {
     let mut lines = shown.lines().map(str::trim);
     if !lines
         .clone()
@@ -549,9 +587,11 @@ fn service_address(shown: &str) -> Option<&str> {
         return None;
     }
     lines.find(|l| l.starts_with("Addresses :"))?;
-    let address = lines.next()?.strip_prefix("0 : ")?;
-    // macOS makes one up if nobody answers.
-    (!address.starts_with("169.254.")).then_some(address)
+    // Each with its number in front.
+    let addresses = lines.map_while(|l| Some(l.split_once(" : ")?.1));
+    addresses
+        .take_while(|a| !a.ends_with('{'))
+        .find(|a| family.is_real(a))
 }
 
 #[cfg(test)]
@@ -614,18 +654,30 @@ mod tests {
 
     #[test]
     fn scutil_answers() {
-        let id = service_id("  subKey [3] = State:/Network/Service/DHCP-feth9271/IPv4");
+        let id = service_id(
+            "  subKey [3] = State:/Network/Service/DHCP-feth9271/IPv4",
+            "IPv4",
+        );
         assert_eq!(id, Some("DHCP-feth9271"));
-        assert_eq!(service_id("State:/Network/Service/a b/IPv4"), None);
-        assert_eq!(service_id("  no key"), None);
+        assert_eq!(service_id("State:/Network/Service/a b/IPv4", "IPv4"), None);
+        assert_eq!(service_id("  no key", "IPv4"), None);
 
         let shown = "<dictionary> {\n  Addresses : <array> {\n    0 : 10.0.0.5\n  }\n  \
                      InterfaceName : feth9271\n  Router : 10.0.0.1\n}\n";
-        assert_eq!(service_address(shown), Some("10.0.0.5"));
-        assert_eq!(service_address(&shown.replace("9271", "927")), None);
+        assert_eq!(service_address(shown, Family::V4), Some("10.0.0.5"));
         assert_eq!(
-            service_address(&shown.replace("10.0.0.5", "169.254.1.1")),
+            service_address(&shown.replace("9271", "927"), Family::V4),
             None
         );
+        assert_eq!(
+            service_address(&shown.replace("10.0.0.5", "169.254.1.1"), Family::V4),
+            None
+        );
+
+        let shown = "<dictionary> {\n  Addresses : <array> {\n    0 : fe80::1\n    1 : 2001:db8::5\n  }\n  \
+                     InterfaceName : feth9271\n  Router : fe80::2\n}\n";
+        assert_eq!(service_address(shown, Family::V6), Some("2001:db8::5"));
+        let local = shown.replace("    1 : 2001:db8::5\n", "");
+        assert_eq!(service_address(&local, Family::V6), None);
     }
 }
