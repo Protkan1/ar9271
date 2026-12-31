@@ -316,7 +316,7 @@ mod tests {
 
     #[test]
     fn secrets() {
-        for (kind, sizes) in [(OPEN, 2..=33), (WITH_KEY, 34..=65), (2, 1..=0)] {
+        for (kind, sizes) in [(OPEN, 2..=33), (WITH_KEY, 34..=65)] {
             for len in 1..80 {
                 let mut data = vec![7; len];
                 data[0] = kind;
@@ -326,6 +326,7 @@ mod tests {
             }
         }
         assert!(Secret::parse(&[]).is_none());
+        assert!(Secret::parse(&[2; 40]).is_none());
     }
 
     #[test]
