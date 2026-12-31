@@ -22,7 +22,7 @@ use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as Time;
-use smoltcp::wire::{EthernetAddress, IpCidr, Ipv4Address, Ipv4Cidr};
+use smoltcp::wire::{EthernetAddress, IpCidr, Ipv4Address, Ipv4Cidr, Ipv6Address, Ipv6Cidr};
 
 const HOST_MAC: [u8; 6] = [2, 0, 0, 0x92, 0x71, 1];
 const ROUTER_MAC: [u8; 6] = [2, 0, 0, 0x92, 0x71, 2];
@@ -30,6 +30,10 @@ const ROUTER: [u8; 4] = [10, 92, 71, 1];
 const HOST: [u8; 4] = [10, 92, 71, 50];
 /// Reserved for documentation, so only the simulated router answers.
 const FAR_AWAY: &str = "http://198.51.100.7/";
+const FAR_AWAY_V6: &str = "http://[2001:db8:ffff::7]/";
+/// The router's IPv6 address, and what it says about its network.
+const ROUTER_V6: Ipv6Address = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0x9271, 1);
+const PREFIX: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 0x9271, 0, 0, 0, 0, 0);
 const FILE_LEN: usize = 60_000_000;
 
 /// Answer to a DISCOVER or REQUEST.
@@ -85,6 +89,40 @@ fn dhcp(frame: &[u8]) -> Option<Vec<u8>> {
     Some([&HOST_MAC[..], &ROUTER_MAC, &[8, 0], &ip, &udp, &p].concat())
 }
 
+/// Tells everybody how to make an IPv6 address (RFC 4861, 4.2).
+fn advertisement() -> Vec<u8> {
+    let all = Ipv6Address::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
+    let mut message = vec![134, 0, 0, 0, 64, 0, 0x07, 0x08];
+    message.extend([0; 8]);
+    message.extend([1, 1]);
+    message.extend(ROUTER_MAC);
+    // On this link, and good for making addresses; for an hour.
+    message.extend([3, 4, 64, 0xc0, 0, 0, 14, 16, 0, 0, 14, 16, 0, 0, 0, 0]);
+    message.extend(PREFIX.octets());
+    let len = message.len() as u16;
+    let mut summed = [ROUTER_V6.octets(), all.octets()].concat();
+    summed.extend([0, 0]);
+    summed.extend(len.to_be_bytes());
+    summed.extend([0, 0, 0, 58]);
+    summed.extend(&message);
+    let mut sum: u32 = summed
+        .chunks(2)
+        .map(|b| u32::from(u16::from_be_bytes([b[0], b[1]])))
+        .sum();
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    message[2..4].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    let mut frame = vec![0x33, 0x33, 0, 0, 0, 1];
+    frame.extend(ROUTER_MAC);
+    frame.extend([0x86, 0xdd, 0x60, 0, 0, 0]);
+    frame.extend(len.to_be_bytes());
+    frame.extend([58, 255]);
+    frame.extend(ROUTER_V6.octets());
+    frame.extend(all.octets());
+    frame.extend(message);
+    frame
+}
+
 #[derive(Default)]
 struct Queues {
     incoming: VecDeque<Vec<u8>>,
@@ -132,6 +170,11 @@ fn router(mut bridge: Bridge, stop: Arc<AtomicBool>, mute: Arc<AtomicBool>) {
     iface.update_ip_addrs(|a| a.push(IpCidr::Ipv4(Ipv4Cidr::new(own, 24))).unwrap());
     iface.set_any_ip(true);
     iface.routes_mut().add_default_ipv4_route(own).unwrap();
+    let own = IpCidr::Ipv6(Ipv6Cidr::new(ROUTER_V6, 64));
+    iface.update_ip_addrs(|a| a.push(own).unwrap());
+    let routes = iface.routes_mut();
+    routes.add_default_ipv6_route(ROUTER_V6).unwrap();
+    let mut advertised = Instant::now();
     let mut sockets = SocketSet::new(vec![]);
     let handles: Vec<_> = (0..4)
         .map(|_| {
@@ -145,6 +188,10 @@ fn router(mut bridge: Bridge, stop: Arc<AtomicBool>, mute: Arc<AtomicBool>) {
 
     while !stop.load(Ordering::Relaxed) {
         let mut idle = true;
+        if advertised.elapsed() > Duration::from_secs(1) && !mute.load(Ordering::Relaxed) {
+            advertised = Instant::now();
+            bridge.send(&advertisement()).unwrap();
+        }
         while let Some((_, frame)) = bridge.next().unwrap() {
             idle = false;
             // The stack would claim every address, also the one just leased.
@@ -246,6 +293,27 @@ fn macos_uses_the_bridge() {
         println!("{ping}");
         assert!(ping.contains(" 0.0% packet loss"));
 
+        let route = || output("/sbin/route", &["-n", "get", "-inet6", "default"]);
+        wait_for("IPv6", || route().contains("feth9271"));
+        println!("{}", output("/sbin/ifconfig", &["feth9271"]));
+        println!("{}", output("/usr/sbin/scutil", &["--nwi"]));
+        let format = "%{http_code} %{size_download} %{local_ip}";
+        let args = [
+            "-sS",
+            "-g",
+            "-m",
+            "60",
+            "-o",
+            "/dev/null",
+            "-w",
+            format,
+            FAR_AWAY_V6,
+        ];
+        let result = output("/usr/bin/curl", &args);
+        println!("over IPv6: {result}");
+        let wanted = format!("200 {FILE_LEN} 2001:db8:9271:");
+        assert!(result.starts_with(&wanted), "{result}");
+
         // Something takes the network away from macOS.
         output(
             "/usr/bin/sudo",
@@ -288,6 +356,7 @@ fn macos_uses_the_bridge() {
         network.join().unwrap();
         let gone = output("/sbin/ifconfig", &["feth9271"]);
         assert!(gone.contains("does not exist"), "{gone}");
+        assert!(!route().contains("feth9271"));
         wait_for("way back", || default_route() == before);
     }
 }
