@@ -6,14 +6,15 @@
 
 use hmac::{Hmac, Mac as _};
 use p256::elliptic_curve::PrimeField;
-use p256::elliptic_curve::bigint::{Encoding, NonZero, U256};
-use p256::elliptic_curve::generic_array::GenericArray;
+use p256::elliptic_curve::array::Array;
+use p256::elliptic_curve::bigint::{NonZero, U256};
 use p256::elliptic_curve::group::Group;
-use p256::elliptic_curve::hash2curve::{FromOkm, GroupDigest, MapToCurve};
+use p256::elliptic_curve::ops::Reduce;
 use p256::elliptic_curve::point::DecompressPoint;
-use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
+use p256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
 use p256::elliptic_curve::subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
-use p256::{AffinePoint, EncodedPoint, NistP256, ProjectivePoint, Scalar};
+use p256::hash2curve::MapToCurve;
+use p256::{AffinePoint, NistP256, ProjectivePoint, Scalar, Sec1Point};
 use sha2::Sha256;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -81,12 +82,12 @@ impl PasswordPoint {
             // HKDF-Expand to 48 bytes.
             let first = hmac(&*seed, &[label, &[1]]);
             let second = hmac(&*seed, &[&*first, label, &[2]]);
-            let mut okm = GenericArray::default();
+            let mut okm = Array::default();
             okm[..32].copy_from_slice(&*first);
             okm[32..].copy_from_slice(&second[..16]);
-            let u = <NistP256 as GroupDigest>::FieldElement::from_okm(&okm);
+            let u = <NistP256 as MapToCurve>::FieldElement::reduce(&okm);
             okm.zeroize();
-            u.map_to_curve()
+            NistP256::map_to_curve(u)
         };
         PasswordPoint(point(b"SAE Hash to Element u1 P1") + point(b"SAE Hash to Element u2 P2"))
     }
@@ -161,7 +162,7 @@ fn hunt(password: &[u8], own: Mac, peer: Mac) -> Option<ProjectivePoint> {
 }
 
 fn scalar(bytes: &[u8]) -> Option<Scalar> {
-    Scalar::from_repr(*GenericArray::from_slice(bytes)).into()
+    Scalar::from_repr(bytes.try_into().ok()?).into()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,8 +251,9 @@ impl Exchange {
             .filter(|s| *s != Scalar::ZERO && *s != Scalar::ONE)
             .ok_or(SaeError::Malformed)?;
         // Only points on the curve.
-        let point = EncodedPoint::from_untagged_bytes(GenericArray::from_slice(&theirs[32..]));
-        let point: Option<ProjectivePoint> = ProjectivePoint::from_encoded_point(&point).into();
+        let point = Sec1Point::from_bytes([&[4], &theirs[32..]].concat())
+            .map_err(|_| SaeError::Malformed)?;
+        let point: Option<ProjectivePoint> = ProjectivePoint::from_sec1_point(&point).into();
         let point = point.ok_or(SaeError::Malformed)?;
 
         let mut secret = (self.element * their_scalar + point) * self.random;
@@ -275,7 +277,7 @@ fn encode(point: &ProjectivePoint) -> Option<[u8; 64]> {
     if bool::from(point.is_identity()) {
         return None;
     }
-    let encoded = point.to_affine().to_encoded_point(false);
+    let encoded = point.to_affine().to_sec1_point(false);
     encoded.as_bytes()[1..].try_into().ok()
 }
 
