@@ -16,9 +16,46 @@ jobs:
       - run: script -q /dev/null cargo +stable test --locked --test bridge -- --ignored --nocapture --test-threads=1
         timeout-minutes: 8
       - run: cargo +stable build --release --locked --target x86_64-apple-darwin
+      # The menu, in a terminal like a user's.
+      - run: python3 tools/menu.py target/x86_64-apple-darwin/release/ar9271
       # tar keeps the executable bit, which artifact zips drop.
       - run: tar -czf ar9271-macos-x86_64.tar.gz -C target/x86_64-apple-darwin/release ar9271
+      - run: shasum -a 256 ar9271-macos-x86_64.tar.gz > ar9271-macos-x86_64.tar.gz.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: ar9271-macos-x86_64
-          path: ar9271-macos-x86_64.tar.gz
+          path: ar9271-macos-x86_64.tar.gz*
+  # A new version number on the main branch becomes a release.
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ar9271-macos-x86_64
+      - run: |
+          tag="v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "$tag exists"
+          else
+            gh release create "$tag" ar9271-macos-x86_64.tar.gz ar9271-macos-x86_64.tar.gz.sha256 \
+              --target "$GITHUB_SHA" --title "$tag" --notes "macOS 14, Intel."
+          fi
+  update:
+    needs: release
+    runs-on: macos-15-intel
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      AR9271_VERSION: "0.0.1"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: script -q /dev/null cargo +stable test --locked --test update -- --ignored --nocapture
+        timeout-minutes: 8

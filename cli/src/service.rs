@@ -35,6 +35,8 @@ const LABEL: &str = "io.github.ar9271";
 const TARGET: &str = "system/io.github.ar9271";
 const DIRECTORY: &str = "/Library/PrivilegedHelperTools";
 const PROGRAM: &str = "/Library/PrivilegedHelperTools/ar9271";
+/// The version before, in case the new one cannot connect.
+const PREVIOUS: &str = "/Library/PrivilegedHelperTools/ar9271.previous";
 /// So that the commands work in any folder.
 const LINK: &str = "/usr/local/bin/ar9271";
 const PLIST: &str = "/Library/LaunchDaemons/io.github.ar9271.plist";
@@ -111,11 +113,7 @@ pub fn install() -> Result<bool, Error> {
             "{}: Mac her açıldığında kendiliğinden bağlanacak, şimdi de bağlanıyor.",
             if update { "GÜNCELLENDİ" } else { "KURULDU" }
         );
-        println!("Komutlar artık her klasörde çalışır:");
-        println!("  ar9271 scan         yakındaki ağları tarar");
-        println!("  ar9271 connect      ağ seçtirir, parolasını sorar ve bağlanır");
-        println!("  ar9271 disconnect   bağlantıyı keser");
-        println!("  ar9271 status       durumu gösterir");
+        println!("Ana menü için her klasörde şunu yazın: ar9271");
     }
     Ok(done)
 }
@@ -130,6 +128,43 @@ pub fn uninstall() -> Result<bool, Error> {
         println!("KALDIRILDI: program, ayarı ve kayıtlı ağlar silindi.");
     }
     Ok(done)
+}
+
+/// Whether this very program is the installed one.
+pub fn is_installed_program() -> bool {
+    std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .is_ok_and(|program| program == Path::new(PROGRAM))
+}
+
+pub fn has_previous() -> bool {
+    Path::new(PREVIOUS).exists()
+}
+
+/// Goes back to the version before the last update. Works without a network.
+pub fn rollback() -> Result<bool, Error> {
+    if !installed() || !has_previous() {
+        println!("HATA: önceki sürüm yok.");
+        return Ok(false);
+    }
+    println!("Şimdi bu Mac'in parolası sorulacak: önceki sürüme dönmek için.");
+    let done = run_as_root("rollback-root", &[]);
+    if done {
+        println!("ÖNCEKİ SÜRÜME DÖNÜLDÜ. Şimdi bağlanıyor.");
+    }
+    Ok(done)
+}
+
+/// Swaps the two, so that doing it again undoes it.
+pub fn rollback_root() -> ExitCode {
+    report(require_root().and_then(|()| {
+        let previous = fs::read(PREVIOUS)?;
+        let current = fs::read(PROGRAM)?;
+        stop_service();
+        write(PREVIOUS, 0o755, &current)?;
+        write(PROGRAM, 0o755, &previous)?;
+        start_service()
+    }))
 }
 
 fn run_as_root(command: &str, secret: &[u8]) -> bool {
@@ -185,7 +220,7 @@ pub fn uninstall_root() -> ExitCode {
     report(require_root().map(|()| {
         stop_service();
         // Each may be missing after an interrupted installation.
-        for file in [PLIST, PROGRAM, NETWORKS, OLD_KEY, LOG, SOCKET] {
+        for file in [PLIST, PROGRAM, PREVIOUS, NETWORKS, OLD_KEY, LOG, SOCKET] {
             let _ = fs::remove_file(file);
         }
         if fs::read_link(LINK).is_ok_and(|to| to == Path::new(PROGRAM)) {
@@ -201,7 +236,13 @@ fn set_up() -> io::Result<()> {
         fs::set_permissions(DIRECTORY, Permissions::from_mode(0o755))?;
     }
     // Copied by content, without the mark of downloaded files.
-    write(PROGRAM, 0o755, &fs::read(std::env::current_exe()?)?)?;
+    let program = fs::read(std::env::current_exe()?)?;
+    if let Ok(old) = fs::read(PROGRAM)
+        && old != program
+    {
+        write(PREVIOUS, 0o755, &old)?;
+    }
+    write(PROGRAM, 0o755, &program)?;
     write(PLIST, 0o644, plist().as_bytes())?;
     // Only for convenience.
     if fs::symlink_metadata(LINK).is_err()
@@ -210,6 +251,10 @@ fn set_up() -> io::Result<()> {
     {
         println!("UYARI: {LINK} oluşturulamadı: {e}");
     }
+    start_service()
+}
+
+fn start_service() -> io::Result<()> {
     system(LAUNCHCTL, &["bootstrap", "system", PLIST]).map(drop)
 }
 

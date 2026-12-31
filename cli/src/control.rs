@@ -205,9 +205,15 @@ pub fn disconnect() -> Result<bool, Error> {
     tell(ask(Kind::Disconnect, &[], |_| {}))
 }
 
-pub fn status() -> Result<bool, Error> {
+/// What the service is doing, and the names of the known networks.
+pub fn summary() -> (Result<String, String>, Vec<String>) {
     let mut known = Vec::new();
     let answer = ask(Kind::Status, &[], |(_, ssid)| known.push(readable(&ssid)));
+    (answer, known)
+}
+
+pub fn status() -> Result<bool, Error> {
+    let (answer, known) = summary();
     let done = tell(answer)?;
     if done && !known.is_empty() {
         println!("Kayıtlı ağlar: {}", known.join(", "));
