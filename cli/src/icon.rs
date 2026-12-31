@@ -4,7 +4,9 @@
 //! commands do. Whatever takes time happens on threads. A timer brings the
 //! results to the menu, since only the main thread may touch it.
 
+use std::cell::{Cell, RefCell};
 use std::process::{Command, ExitCode};
+use std::ptr;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, sleep};
 use std::time::Duration;
@@ -12,14 +14,16 @@ use std::time::Duration;
 use ar9271_core::rx::readable;
 use ar9271_core::wpa;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy,
-    NSControlStateValueOn, NSImage, NSMenu, NSMenuItem, NSSecureTextField, NSStatusBar,
-    NSStatusItem, NSVariableStatusItemLength,
+    NSControlStateValueOn, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSSecureTextField,
+    NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSTimer};
+use objc2_foundation::{
+    NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
+};
 
 use crate::control::{self, Nearby, Secret};
 
@@ -50,7 +54,7 @@ enum News {
     Problem(String),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq)]
 struct View {
     state: String,
     networks: Vec<Nearby>,
@@ -63,7 +67,10 @@ struct Ivars {
     menu: Retained<NSMenu>,
     jobs: Sender<Job>,
     news: Receiver<News>,
-    view: std::cell::RefCell<View>,
+    view: RefCell<View>,
+    drawn: RefCell<Option<View>>,
+    /// The menu is on the screen.
+    open: Cell<bool>,
 }
 
 define_class!(
@@ -78,6 +85,16 @@ define_class!(
         #[unsafe(method(refresh:))]
         fn refresh(&self, _timer: &AnyObject) {
             self.take_news();
+        }
+
+        #[unsafe(method(open:))]
+        fn open(&self, _sender: Option<&AnyObject>) {
+            if !self.ivars().open.get()
+                && let Some(button) = self.ivars().item.button(self.mtm())
+            {
+                // SAFETY: no sender is needed.
+                unsafe { button.performClick(None) };
+            }
         }
 
         #[unsafe(method(look:))]
@@ -118,6 +135,20 @@ define_class!(
         #[unsafe(method(quit:))]
         fn quit(&self, _sender: &AnyObject) {
             NSApplication::sharedApplication(self.mtm()).terminate(None);
+        }
+    }
+
+    unsafe impl NSObjectProtocol for Icon {}
+
+    unsafe impl NSMenuDelegate for Icon {
+        #[unsafe(method(menuWillOpen:))]
+        fn menu_will_open(&self, _menu: &NSMenu) {
+            self.ivars().open.set(true);
+        }
+
+        #[unsafe(method(menuDidClose:))]
+        fn menu_did_close(&self, _menu: &NSMenu) {
+            self.ivars().open.set(false);
         }
     }
 );
@@ -161,16 +192,25 @@ impl Icon {
             self.draw();
         }
         if let Some(text) = problem {
+            self.ivars().menu.cancelTracking();
             self.tell(&text);
-        } else if open && let Some(button) = self.ivars().item.button(self.mtm()) {
-            // The menu closed when the search was chosen.
-            // SAFETY: no sender is needed.
-            unsafe { button.performClick(None) };
+        } else if open {
+            // The menu closed when the search was chosen. Opening it lasts
+            // until it closes again, which would hold the timer up here.
+            let nothing = ptr::null::<AnyObject>();
+            // SAFETY: the method exists and takes an optional object.
+            let _: () = unsafe {
+                msg_send![self, performSelector: sel!(open:), withObject: nothing, afterDelay: 0.0f64]
+            };
         }
     }
 
     fn draw(&self) {
         let view = self.ivars().view.borrow();
+        // The menu may be open, so leave it alone if nothing changed.
+        if self.ivars().drawn.replace(Some(view.clone())).as_ref() == Some(&*view) {
+            return;
+        }
         let connected = is_connected(&view.state);
         if let Some(button) = self.ivars().item.button(self.mtm()) {
             let name = NSString::from_str(if connected { ON } else { OFF });
@@ -326,7 +366,8 @@ pub fn run() -> ExitCode {
     let (jobs, to_do) = mpsc::channel();
     let (sender, news) = mpsc::channel();
     if DEMO {
-        demo(&sender);
+        let sender = sender.clone();
+        thread::spawn(move || demo(&sender));
     }
     let worker = sender.clone();
     thread::spawn(move || {
@@ -358,13 +399,17 @@ pub fn run() -> ExitCode {
             menu,
             jobs,
             news,
-            view: std::cell::RefCell::default(),
+            view: RefCell::default(),
+            drawn: RefCell::default(),
+            open: Cell::default(),
         },
     );
+    let delegate = ProtocolObject::from_ref(&*icon);
+    icon.ivars().menu.setDelegate(Some(delegate));
     icon.draw();
     // SAFETY: the target has this method, and lives until the program ends.
-    let _timer = unsafe {
-        NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+    let timer = unsafe {
+        NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
             REFRESH_SECONDS,
             &icon,
             sel!(refresh:),
@@ -372,6 +417,9 @@ pub fn run() -> ExitCode {
             true,
         )
     };
+    // Also while the menu is open.
+    // SAFETY: the mode is a constant of the system.
+    unsafe { NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
     app.run();
     ExitCode::SUCCESS
 }
@@ -389,8 +437,10 @@ fn demo(news: &Sender<News>) {
         network("Kafe", -70, true, false),
         network("Ofis", -82, false, false),
     ];
-    let _ = news.send(News::State("BAĞLI: Ev, adres 192.0.2.7".into()));
     let _ = news.send(News::Networks(networks));
+    // By then the menu is open, and has to follow.
+    sleep(POLL);
+    let _ = news.send(News::State("BAĞLI: Ev, adres 192.0.2.7".into()));
 }
 
 #[cfg(test)]
