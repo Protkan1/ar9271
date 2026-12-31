@@ -9,7 +9,9 @@ osascript -e 'tell application "System Events" to tell process "ar9271"
   end ignoring
 end tell'
 sleep 3
-screencapture -x -R "$((${WIDTH:-1024} - 640)),0,640,360" icon.png || screencapture -x icon.png
+screencapture -x icon.png
+wide=$(sips -g pixelWidth icon.png | awk '/pixelWidth/ { print $2 }')
+sips --cropToHeightWidth 420 900 --cropOffset 0 $((wide - 900)) icon.png > /dev/null
 sips -s format jpeg -s formatOptions 60 -Z 900 icon.png --out icon.jpg > /dev/null
 echo "IMAGE $(base64 -i icon.jpg | tr -d '\n')"
 kill %1
