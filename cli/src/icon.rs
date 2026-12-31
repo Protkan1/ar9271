@@ -31,6 +31,9 @@ const OFF: &str = "antenna.radiowaves.left.and.right.slash";
 /// Opens the main menu there.
 const TERMINAL: [&str; 3] = ["-a", "Terminal", "/usr/local/bin/ar9271"];
 
+/// A build for screenshots: the menu opens by itself, with made-up networks.
+const DEMO: bool = option_env!("AR9271_DEMO").is_some();
+
 enum Job {
     Look,
     Known(Vec<u8>),
@@ -322,6 +325,9 @@ pub fn run() -> ExitCode {
     };
     let (jobs, to_do) = mpsc::channel();
     let (sender, news) = mpsc::channel();
+    if DEMO {
+        demo(&sender);
+    }
     let worker = sender.clone();
     thread::spawn(move || {
         for job in to_do {
@@ -333,7 +339,7 @@ pub fn run() -> ExitCode {
         }
     });
     thread::spawn(move || {
-        while sender.send(state()).is_ok() {
+        while DEMO || sender.send(state()).is_ok() {
             sleep(POLL);
         }
     });
@@ -368,6 +374,23 @@ pub fn run() -> ExitCode {
     };
     app.run();
     ExitCode::SUCCESS
+}
+
+fn demo(news: &Sender<News>) {
+    let network = |name: &str, signal_dbm, usable, known| Nearby {
+        signal_dbm,
+        channel: 1,
+        usable,
+        known,
+        ssid: name.into(),
+    };
+    let networks = vec![
+        network("Ev", -45, true, true),
+        network("Kafe", -70, true, false),
+        network("Ofis", -82, false, false),
+    ];
+    let _ = news.send(News::State("BAĞLI: Ev, adres 192.0.2.7".into()));
+    let _ = news.send(News::Networks(networks));
 }
 
 #[cfg(test)]
