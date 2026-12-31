@@ -65,5 +65,6 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 smoltcp = { version = "0.14", default-features = false, features = [
     "auto-icmp-echo-reply",
+    "iface-max-addr-count-4",
     "proto-ipv6",
 ] }

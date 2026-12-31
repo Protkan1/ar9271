@@ -170,8 +170,12 @@ fn router(mut bridge: Bridge, stop: Arc<AtomicBool>, mute: Arc<AtomicBool>) {
     iface.update_ip_addrs(|a| a.push(IpCidr::Ipv4(Ipv4Cidr::new(own, 24))).unwrap());
     iface.set_any_ip(true);
     iface.routes_mut().add_default_ipv4_route(own).unwrap();
-    let own = IpCidr::Ipv6(Ipv6Cidr::new(ROUTER_V6, 64));
-    iface.update_ip_addrs(|a| a.push(own).unwrap());
+    let mut inside = PREFIX.octets();
+    inside[15] = 1;
+    for own in [ROUTER_V6, inside.into()] {
+        let own = IpCidr::Ipv6(Ipv6Cidr::new(own, 64));
+        iface.update_ip_addrs(|a| a.push(own).unwrap());
+    }
     let routes = iface.routes_mut();
     routes.add_default_ipv6_route(ROUTER_V6).unwrap();
     let mut advertised = Instant::now();
