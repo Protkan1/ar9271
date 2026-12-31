@@ -1,7 +1,11 @@
-//! Stage 3: joins a network and stays connected.
+//! Joins a network, and gives it to macOS.
 
 use std::collections::HashSet;
 use std::io::{Write, stdin, stdout};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "macos")]
+use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use ar9271_core::chip::Chip;
@@ -11,29 +15,37 @@ use ar9271_core::station::{self, Offer, Station, StationError};
 use ar9271_core::usb::{Adapter, Error};
 use ar9271_core::wpa;
 
-use crate::{Heard, dhcp, listen, start};
+#[cfg(target_os = "macos")]
+use crate::bridge::Bridge;
+use crate::{Heard, listen, start};
+#[cfg(target_os = "macos")]
+use limits::*;
 
 const CALIBRATION_TIMEOUT: Duration = Duration::from_secs(5);
-const GOAL: Duration = Duration::from_secs(10 * 60);
-const REPORT_INTERVAL: Duration = Duration::from_secs(30);
-/// Until the first answer; then only with every report.
-const DISCOVER_INTERVAL: Duration = Duration::from_secs(3);
+#[cfg(target_os = "macos")]
+mod limits {
+    use std::time::Duration;
 
-pub fn connect() -> Result<bool, Error> {
-    let Some((network, key)) = pick()? else {
-        return Ok(false);
-    };
-    let Some((station, mac)) = join(&network, key, Offer::FULL, false)? else {
-        return Ok(false);
-    };
-    println!("10 dakika bekleniyor.");
-    let (chip, passed) = hold(station, mac);
-    finish(chip);
-    Ok(passed)
+    pub const RETRY_FIRST: Duration = Duration::from_secs(2);
+    pub const RETRY_LAST: Duration = Duration::from_secs(60);
+    /// A connection that lasted this long was a good one.
+    pub const STABLE: Duration = Duration::from_secs(60);
+    /// Frames taken from one side before the other gets its turn.
+    pub const BATCH: usize = 32;
+    pub const BUSY: Duration = Duration::from_millis(200);
+    pub const WAIT_BUSY: Duration = Duration::from_millis(1);
+    pub const WAIT_IDLE: Duration = Duration::from_millis(5);
+}
+
+/// The chosen network and the adapter's own address.
+pub struct Network {
+    pub heard: Heard,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub own: Mac,
 }
 
 /// Lets the user pick a network and asks for its password.
-pub fn pick() -> Result<Option<(Heard, [u8; 32])>, Error> {
+pub fn pick() -> Result<Option<(Network, [u8; 32])>, Error> {
     println!("Ağlar aranıyor...");
     let (mut chip, eeprom) = start(1)?;
     let mut list = listen(&mut chip, &eeprom)?;
@@ -49,17 +61,25 @@ pub fn pick() -> Result<Option<(Heard, [u8; 32])>, Error> {
         return Ok(None);
     };
 
-    Ok(Some((network, master_key)))
+    let own = eeprom.mac();
+    Ok(Some((
+        Network {
+            heard: network,
+            own,
+        },
+        master_key,
+    )))
 }
 
 /// Joins a network. Failures are already told.
 pub fn join(
-    network: &Heard,
+    network: &Network,
     master_key: [u8; 32],
     offer: Offer,
     calibrated: bool,
 ) -> Result<Option<(Station<Adapter>, Mac)>, Error> {
     println!("Bağlanılıyor...");
+    let network = &network.heard;
     let (mut chip, eeprom) = start(network.channel)?;
     chip.tune(&eeprom, radio::frequency(network.channel).unwrap())?;
     if calibrated {
@@ -108,93 +128,150 @@ pub fn finish(chip: Chip<Adapter>) {
     }
 }
 
-/// Stays connected until the goal or a failure.
-fn hold(mut station: Station<Adapter>, mac: Mac) -> (Chip<Adapter>, bool) {
-    let started = Instant::now();
-    let mut next_report = started + REPORT_INTERVAL;
-    let mut next_discover = started;
-    let (mut asked, mut offers) = (0u32, 0u32);
-    let result = loop {
-        let now = Instant::now();
-        if now >= started + GOAL {
-            break Ok(());
-        }
-        if now >= next_discover {
-            // Alternates between both kinds of answer, so that both keys
-            // are used.
-            let frame = dhcp::discover(mac, asked, asked % 2 == 1);
-            asked += 1;
-            next_discover = now
-                + if offers < 2 {
-                    DISCOVER_INTERVAL
-                } else {
-                    REPORT_INTERVAL
-                };
-            if let Err(e) = station.send(&frame) {
-                break Err(e);
-            }
-        }
-        if now >= next_report {
-            next_report += REPORT_INTERVAL;
-            report(&station, started, offers, asked);
-        }
-        match station.receive(next_discover.min(next_report)) {
-            Ok(Some(frame)) => {
-                if let Some(ip) = (0..asked).rev().find_map(|t| dhcp::offer(&frame, t)) {
-                    if offers == 0 {
-                        println!(
-                            "Modem cevap verdi, önerilen adres {ip}. Şifreli trafik iki yönde de çalışıyor."
-                        );
-                    }
-                    offers += 1;
-                }
-            }
-            Ok(None) => {}
-            Err(e) => break Err(e),
-        }
-    };
-    report(&station, started, offers, asked);
-    log::info!("{:?} {:?}", station.counters(), station.tx_counters());
-    let passed = match result {
-        Err(e) => {
-            log::error!("connection lost: {e}");
-            println!(
-                "HATA: {} saniye sonra koptu: {}",
-                started.elapsed().as_secs(),
-                explain(&e)
-            );
-            false
-        }
-        Ok(()) if offers == 0 => {
-            println!("HATA: 10 dakika bağlı kaldı ama modem DHCP'ye hiç cevap vermedi");
-            false
-        }
-        Ok(()) => {
-            println!("AŞAMA 3 GEÇTİ: 10 dakika kopmadı");
-            true
-        }
-    };
-    (station.leave(), passed)
+/// Set by Ctrl+C, or when the terminal closes.
+#[cfg(target_os = "macos")]
+static STOP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+extern "C" fn stop(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
 }
 
-fn report(station: &Station<Adapter>, started: Instant, offers: u32, asked: u32) {
-    let (c, tx) = (station.counters(), station.tx_counters());
-    let s = started.elapsed().as_secs();
-    println!(
-        "{:02}:{:02}  {} dBm, beacon {}, alınan {}, çözülemeyen {}, tekrar {}, \
-         gönderilen {} (onaylı {}, kayıp {}), DHCP {offers}/{asked}, grup anahtarı {}",
-        s / 60,
-        s % 60,
-        c.signal_dbm,
-        c.beacons,
-        c.received,
-        c.undecryptable,
-        c.replayed,
-        tx.sent,
-        tx.acked,
-        tx.failed + tx.unknown,
-        c.group_updates
-    );
+#[cfg(target_os = "macos")]
+fn stopped() -> bool {
+    STOP.load(Ordering::Relaxed)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn connect() -> Result<bool, Error> {
+    println!("HATA: bu komut yalnızca macOS'ta çalışır");
+    Ok(false)
+}
+
+/// Gives macOS the network, until Ctrl+C.
+#[cfg(target_os = "macos")]
+pub fn connect() -> Result<bool, Error> {
+    // SAFETY: no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        println!("HATA: sudo olmadan çalıştırın. Gerektiğinde parolanızı kendisi sorar.");
+        return Ok(false);
+    }
+    let Some((network, key)) = pick()? else {
+        return Ok(false);
+    };
+    println!("\nŞimdi Wi-Fi'ın değil, bu Mac'in parolası sorulacak: ağ arabirimi eklemek için.");
+    let mac = network.own.0;
+    let bridge = std::env::current_exe().and_then(|program| Bridge::start(&program, mac));
+    let mut bridge = match bridge {
+        Ok(Some(bridge)) => bridge,
+        Ok(None) => {
+            println!("HATA: ağ arabirimi açılamadı");
+            return Ok(false);
+        }
+        Err(e) => {
+            println!("HATA: ağ arabirimi açılamadı: {e}");
+            return Ok(false);
+        }
+    };
+    for signal in [libc::SIGINT, libc::SIGHUP, libc::SIGTERM] {
+        let handler: extern "C" fn(libc::c_int) = stop;
+        // SAFETY: the handler only stores to an atomic.
+        unsafe { libc::signal(signal, handler as libc::sighandler_t) };
+    }
+
+    let mut announced = false;
+    let mut pause = RETRY_FIRST;
+    while !stopped() {
+        match join(&network, key, Offer::FULL, false) {
+            Ok(Some((mut station, _))) => {
+                let result = if announced {
+                    Ok(())
+                } else {
+                    println!("Mac adres istiyor. Durdurmak için Control + C.");
+                    announced = true;
+                    bridge.network_up().map_err(Lost::Bridge)
+                };
+                let started = Instant::now();
+                let result = result.and_then(|()| serve(&mut station, &mut bridge));
+                log::info!("{:?} {:?}", station.counters(), station.tx_counters());
+                finish(station.leave());
+                if started.elapsed() > STABLE {
+                    pause = RETRY_FIRST;
+                }
+                match result {
+                    Ok(()) => break,
+                    Err(Lost::Bridge(e)) => {
+                        println!("HATA: ağ arabirimi kapandı: {e}");
+                        return Ok(false);
+                    }
+                    Err(Lost::Network(e)) => {
+                        log::error!("connection lost: {e}");
+                        println!("Bağlantı koptu: {}", explain(&e));
+                    }
+                }
+            }
+            // Without a first success, trying again would not help.
+            Ok(None) if !announced => return Ok(false),
+            Ok(None) => {}
+            Err(e) if !announced => return Err(e),
+            Err(e) => {
+                log::error!("{e}");
+                println!("HATA: {e}");
+            }
+        }
+        if stopped() {
+            break;
+        }
+        println!("{} saniye sonra yeniden denenecek.", pause.as_secs());
+        let until = Instant::now() + pause;
+        while Instant::now() < until && !stopped() {
+            sleep(Duration::from_millis(100));
+        }
+        pause = (pause * 2).min(RETRY_LAST);
+    }
+    println!("\nKapatılıyor, Mac kendi kartına dönüyor.");
+    Ok(true)
+}
+
+#[cfg(target_os = "macos")]
+enum Lost {
+    Network(StationError),
+    Bridge(std::io::Error),
+}
+
+/// Moves frames both ways until Ctrl+C or a failure.
+#[cfg(target_os = "macos")]
+fn serve(station: &mut Station<Adapter>, bridge: &mut Bridge) -> Result<(), Lost> {
+    let mut last_frame = Instant::now();
+    while !stopped() {
+        for _ in 0..BATCH {
+            let Some(frame) = bridge.next().map_err(Lost::Bridge)? else {
+                break;
+            };
+            // Only the driver itself talks to the access point about keys.
+            if frame[12..14] != wpa::ETHERTYPE_EAPOL.to_be_bytes() {
+                station.send(&frame).map_err(Lost::Network)?;
+            }
+            last_frame = Instant::now();
+        }
+        // Frames from macOS wait this long at most.
+        let now = Instant::now();
+        let wait = if now - last_frame < BUSY {
+            WAIT_BUSY
+        } else {
+            WAIT_IDLE
+        };
+        let mut until = now + wait;
+        for _ in 0..BATCH {
+            let Some(frame) = station.receive(until).map_err(Lost::Network)? else {
+                break;
+            };
+            bridge.send(&frame).map_err(Lost::Bridge)?;
+            last_frame = Instant::now();
+            until = last_frame;
+        }
+    }
+    Ok(())
 }
 
 fn choose(list: Vec<Heard>) -> Option<Heard> {

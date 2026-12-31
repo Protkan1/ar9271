@@ -22,3 +22,6 @@ smoltcp = { version = "0.12", default-features = false, features = [
     "assembler-max-segment-count-32",
     "dns-max-result-count-4",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
