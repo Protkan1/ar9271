@@ -15,6 +15,8 @@ mod menu;
 mod net;
 #[cfg(target_os = "macos")]
 mod online;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod secret;
 #[cfg(target_os = "macos")]
 mod service;
 mod speed;

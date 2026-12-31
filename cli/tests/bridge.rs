@@ -380,8 +380,8 @@ fn the_driver_is_confined() {
 #[ignore = "installs the service on the machine"]
 fn the_service_comes_and_goes() {
     let program = Path::new(env!("CARGO_BIN_EXE_ar9271"));
-    // A key and a network name.
-    let secret = [&[1][..], &[0xa5; 32], b"test network"].concat();
+    // A WPA3 password and a network name.
+    let secret = b"\x02\x0atop secrettest network".to_vec();
     let (mut child, mut stream) = bridge::as_root(program, &["install-root"]).unwrap();
     bridge::write_record(&mut stream, Kind::Network, &secret).unwrap();
     assert!(child.wait().unwrap().success());
@@ -459,6 +459,12 @@ fn the_service_comes_and_goes() {
     let (kind, why) = ask(Kind::Network, b"\0test network");
     println!("{why}");
     assert!(kind == Kind::Problem && why.contains("sahte"));
+    let weaker = [&[1][..], &[0xa5; 32], b"test network"].concat();
+    assert!(ask(Kind::Network, &weaker).1.contains("sahte"));
+    // The password is there, but not for everybody.
+    let passwords = "/Library/Application Support/ar9271.passwords";
+    let error = std::fs::read(passwords).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     assert!(run("status").contains("Kayıtlı ağlar: test network"));
     assert_eq!(ask(Kind::Frame, &[0; 14]).0, Kind::Problem);
     println!("{}", output("/bin/ls", &["-l", "/var/run/ar9271.sock"]));

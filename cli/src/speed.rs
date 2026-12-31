@@ -42,7 +42,7 @@ const SINGLE: Offer = Offer {
 };
 
 pub fn test() -> Result<bool, Error> {
-    let Some((network, key)) = pick()? else {
+    let Some((network, secret)) = pick()? else {
         return Ok(false);
     };
     let mut lease = None;
@@ -50,7 +50,7 @@ pub fn test() -> Result<bool, Error> {
     for (name, offer) in VARIANTS {
         println!("\n--- {name}");
         log::info!("variant {name}");
-        let Ok((station, eeprom)) = join(&network, key.clone(), offer, false)? else {
+        let Ok((station, eeprom)) = join(&network, &secret, offer, false)? else {
             results.push((name, 0.0, false));
             continue;
         };
