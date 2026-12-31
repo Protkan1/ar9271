@@ -493,8 +493,8 @@ pub(crate) mod tests {
     fn pair() -> (Supplicant, Authenticator) {
         let master = master_key(b"password", b"IEEE");
         (
-            Supplicant::new(master, STA, AP, RSN_BODY.to_vec(), || [0x55; 32]),
-            Authenticator::new(master, AP, STA),
+            Supplicant::new(master.clone(), STA, AP, RSN_BODY.to_vec(), || [0x55; 32]),
+            Authenticator::new(*master, AP, STA),
         )
     }
 
@@ -523,8 +523,8 @@ pub(crate) mod tests {
 
         let third = ap.third(&RSN_BODY, 1, [9; 16]);
         let done = sta.handle(&third).unwrap();
-        assert_eq!(done.pairwise, Some(temporal));
-        assert_eq!(done.group.as_ref().unwrap().key, [9; 16]);
+        assert_eq!(done.pairwise, Some(temporal.into()));
+        assert_eq!(done.group.as_ref().unwrap().key[..], [9; 16]);
         ap.confirm(&done.reply, true);
         assert_eq!(sta.handle(&third), Err(WpaError::Replay));
 
@@ -562,7 +562,7 @@ pub(crate) mod tests {
         assert!(sta.handle(&third).is_ok());
 
         // A wrong password shows as a bad MIC on message 2.
-        let mut wrong = Supplicant::new([1; 32], STA, AP, vec![], || [0x55; 32]);
+        let mut wrong = Supplicant::new([1; 32].into(), STA, AP, vec![], || [0x55; 32]);
         let reply = wrong.handle(&first).unwrap().reply;
         let m = Message::parse(&reply).unwrap();
         assert!(!m.verify(&ap.keys.as_ref().unwrap().confirmation));
