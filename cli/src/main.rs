@@ -1,6 +1,8 @@
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod bridge;
+#[cfg(target_os = "macos")]
+mod confine;
 mod connect;
 #[cfg(target_os = "macos")]
 mod control;
@@ -45,6 +47,7 @@ const USAGE: &str = "Kullanım:
   ar9271 update       yeni sürüm varsa indirir ve kurar
   ar9271 rollback     önceki sürüme döner
   ar9271 version      bu programın sürümü
+  ar9271 log          son olaylar, sorun ararken
   ar9271 uninstall    kaldırır
 Sorun ararken: ar9271 <probe|info|scan|test|connect> [-v]";
 #[cfg(not(target_os = "macos"))]
@@ -62,6 +65,7 @@ fn main() -> ExitCode {
         ["daemon"] => return service::daemon(),
         ["drive"] => return online::drive(false),
         ["drive", "once"] => return online::drive(true),
+        ["confined"] => return confine::check(),
         ["survey"] => return online::survey(),
         ["install-root"] => return service::install_root(),
         ["uninstall-root"] => return service::uninstall_root(),
@@ -77,6 +81,8 @@ fn main() -> ExitCode {
             ["update"] => (update::run, false),
             #[cfg(target_os = "macos")]
             ["rollback"] => (service::rollback, false),
+            #[cfg(target_os = "macos")]
+            ["log"] => (service::show_log, false),
             #[cfg(unix)]
             ["version"] => (update::show, false),
             ["probe"] => (probe, false),

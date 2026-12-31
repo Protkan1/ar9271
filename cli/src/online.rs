@@ -13,6 +13,7 @@ use ar9271_core::wpa;
 use zeroize::Zeroizing;
 
 use crate::bridge::{Bridge, Kind, read_record, write_record};
+use crate::confine::confine;
 use crate::connect::{Network, explain, finish, join, nearby, pick};
 use crate::control::{Nearby, Secret};
 use crate::helper::{from_stdin, is_root};
@@ -106,6 +107,7 @@ pub fn connect() -> Result<bool, Error> {
 pub fn drive(once: bool) -> ExitCode {
     stop_on_signals();
     let result = from_stdin().and_then(|mut stream| {
+        confine()?;
         let mut known = Vec::new();
         loop {
             match read_record(&mut stream)? {
@@ -134,7 +136,8 @@ pub fn drive(once: bool) -> ExitCode {
 /// Looks for networks once, for the service.
 pub fn survey() -> ExitCode {
     stop_on_signals();
-    end(from_stdin().and_then(|mut stream| match nearby() {
+    let stream = from_stdin().and_then(|stream| confine().map(|()| stream));
+    end(stream.and_then(|mut stream| match nearby() {
         Ok((list, _)) => {
             for heard in &list {
                 write_record(&mut stream, Kind::Nearby, &Nearby::from(heard).to_bytes())?;

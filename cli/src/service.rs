@@ -12,7 +12,7 @@
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, chown, symlink};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -35,7 +35,7 @@ use crate::helper::{Pair, address, from_stdin, is_root, parse_mac, relay, system
 const LABEL: &str = "io.github.ar9271";
 const TARGET: &str = "system/io.github.ar9271";
 const DIRECTORY: &str = "/Library/PrivilegedHelperTools";
-const PROGRAM: &str = "/Library/PrivilegedHelperTools/ar9271";
+pub const PROGRAM: &str = "/Library/PrivilegedHelperTools/ar9271";
 /// The version before, in case the new one cannot connect.
 const PREVIOUS: &str = "/Library/PrivilegedHelperTools/ar9271.previous";
 /// So that the commands work in any folder.
@@ -44,7 +44,11 @@ const PLIST: &str = "/Library/LaunchDaemons/io.github.ar9271.plist";
 /// The icon in the menu bar, for everybody who logs in.
 const ICON_LABEL: &str = "io.github.ar9271.icon";
 const ICON_PLIST: &str = "/Library/LaunchAgents/io.github.ar9271.icon.plist";
+/// launchd opens it as root. Only root can change what is there.
 const LOG: &str = "/Library/Logs/ar9271.log";
+/// More is thrown away when the service starts.
+const MAX_LOG: u64 = 1_000_000;
+const LOG_LINES: usize = 30;
 const NETWORKS: &str = "/Library/Application Support/ar9271.networks";
 /// The first version's only network.
 const OLD_KEY: &str = "/Library/Application Support/ar9271.key";
@@ -134,6 +138,21 @@ pub fn uninstall() -> Result<bool, Error> {
         println!("KALDIRILDI: program, ayarı ve kayıtlı ağlar silindi.");
     }
     Ok(done)
+}
+
+pub fn show_log() -> Result<bool, Error> {
+    let log = match fs::read(LOG) {
+        Ok(log) => String::from_utf8_lossy(&log).into_owned(),
+        Err(e) => {
+            println!("HATA: günlük okunamadı: {e}");
+            return Ok(false);
+        }
+    };
+    let lines: Vec<_> = log.lines().collect();
+    for line in &lines[lines.len().saturating_sub(LOG_LINES)..] {
+        println!("{line}");
+    }
+    Ok(true)
 }
 
 /// Whether this very program is the installed one.
@@ -239,10 +258,16 @@ pub fn uninstall_root() -> ExitCode {
 }
 
 fn set_up() -> io::Result<()> {
-    // Only root can write there, so nobody else can replace what root runs.
     if !Path::new(DIRECTORY).exists() {
         fs::create_dir(DIRECTORY)?;
         fs::set_permissions(DIRECTORY, Permissions::from_mode(0o755))?;
+    }
+    // Otherwise others could replace what root runs.
+    let directory = fs::symlink_metadata(DIRECTORY)?;
+    if !directory.is_dir() || directory.uid() != ROOT || directory.mode() & 0o022 != 0 {
+        return Err(io::Error::other(format!(
+            "{DIRECTORY} yalnızca root'un yazabildiği bir klasör değil"
+        )));
     }
     // Copied by content, without the mark of downloaded files.
     let program = fs::read(std::env::current_exe()?)?;
@@ -304,6 +329,8 @@ fn write(path: &str, mode: u32, content: &[u8]) -> io::Result<()> {
         .open(&new)?;
     file.write_all(content)?;
     fs::set_permissions(&new, Permissions::from_mode(mode))?;
+    // Before the old one goes, in case the power does.
+    file.sync_all()?;
     fs::rename(&new, path)
 }
 
@@ -588,8 +615,13 @@ impl Service {
         };
         let answer = match kind {
             Kind::Status => {
-                for network in &self.lock().networks {
-                    write_record(stream, Kind::Network, &network.ssid)?;
+                // A client that does not read must not hold the state up.
+                let known: Vec<_> = {
+                    let state = self.lock();
+                    state.networks.iter().map(|n| n.ssid.clone()).collect()
+                };
+                for ssid in known {
+                    write_record(stream, Kind::Network, &ssid)?;
                 }
                 Ok(self.status())
             }
@@ -743,6 +775,11 @@ pub fn daemon() -> ExitCode {
         let handler: extern "C" fn(libc::c_int) = stop;
         // SAFETY: the handler only uses atomics and `shutdown`.
         unsafe { libc::signal(signal, handler as libc::sighandler_t) };
+    }
+    if fs::metadata(LOG).is_ok_and(|m| m.len() > MAX_LOG)
+        && let Ok(log) = OpenOptions::new().write(true).open(LOG)
+    {
+        let _ = log.set_len(0);
     }
     Pair::destroy();
     let networks = load().unwrap_or_else(|e| {

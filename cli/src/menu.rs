@@ -98,6 +98,9 @@ fn entries(new: Option<Version>, unknown: bool) -> Vec<Entry> {
         // Showing the menu again does it.
         add("Güncellemeyi yeniden denetle", again, false);
     }
+    if installed {
+        add("Son olayları göster", service::show_log, false);
+    }
     if installed && service::has_previous() {
         add("Önceki sürüme dön", service::rollback, true);
     }

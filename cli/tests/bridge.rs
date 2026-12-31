@@ -356,6 +356,27 @@ print(text.decode())
 }
 
 #[test]
+#[ignore = "needs the program as another user"]
+fn the_driver_is_confined() {
+    // Where `nobody` can start it.
+    let program = "/private/tmp/ar9271-test";
+    std::fs::copy(env!("CARGO_BIN_EXE_ar9271"), program).unwrap();
+    let args = ["-u", "nobody", program, "confined"];
+    let result = output("/usr/bin/sudo", &args);
+    println!("{result}");
+    std::fs::remove_file(program).unwrap();
+    let (before, after) = result.split_once("after").unwrap();
+    assert!(!before.contains("false") && !after.contains("true"));
+    println!(
+        "{}",
+        output(
+            "/bin/ls",
+            &["-lde", "/Library/Logs", "/var/log", "/usr/local/bin"]
+        )
+    );
+}
+
+#[test]
 #[ignore = "installs the service on the machine"]
 fn the_service_comes_and_goes() {
     let program = Path::new(env!("CARGO_BIN_EXE_ar9271"));
@@ -382,7 +403,7 @@ fn the_service_comes_and_goes() {
             .any(|l| l.starts_with("nobody") && l.ends_with("drive"))
     );
     // There is no adapter here.
-    let log = || output("/bin/cat", &["/Library/Logs/ar9271.log"]);
+    let log = || output("/usr/local/bin/ar9271", &["log"]);
     wait_for("log", || log().contains("adaptör takılı değil"));
     println!("{}", log());
     // Not for ordinary users.
