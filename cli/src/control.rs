@@ -5,7 +5,8 @@
 
 use std::io;
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use ar9271_core::rx::readable;
 use ar9271_core::station;
@@ -20,6 +21,7 @@ const MAX_SSID: usize = 32;
 const KEY_LEN: usize = 32;
 /// Longer than the service takes for anything.
 const TIMEOUT: Duration = Duration::from_secs(120);
+const START_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Key and name of a network.
 #[derive(Clone, PartialEq, Eq)]
@@ -86,6 +88,24 @@ impl Nearby {
     }
 }
 
+/// The service takes a moment to start, after an update for example.
+fn reach_service() -> io::Result<UnixStream> {
+    let deadline = Instant::now() + START_TIMEOUT;
+    loop {
+        match UnixStream::connect(SOCKET) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) && Instant::now() < deadline =>
+            {
+                sleep(Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Sends a request and hands every answer but the last to `each`. The last
 /// one says how it went.
 fn ask(kind: Kind, data: &[u8], mut each: impl FnMut(Record)) -> Result<String, String> {
@@ -93,7 +113,7 @@ fn ask(kind: Kind, data: &[u8], mut each: impl FnMut(Record)) -> Result<String, 
         return Err("arka plan hizmeti kurulu değil. Kurmak için: ar9271 install".into());
     }
     let mut talk = || -> io::Result<Result<String, String>> {
-        let mut stream = UnixStream::connect(SOCKET)?;
+        let mut stream = reach_service()?;
         stream.set_read_timeout(Some(TIMEOUT))?;
         write_record(&mut stream, kind, data)?;
         loop {
