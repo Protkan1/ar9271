@@ -40,11 +40,13 @@ const WMI_FLUSH_RECV: u16 = 0x00e;
 const WMI_SET_MODE: u16 = 0x00f;
 const MODE_11NG: u16 = 1;
 
-/// MAC clock for 2.4 GHz OFDM, in MHz.
+/// MAC clock for 2.4 GHz OFDM, in MHz. It is twice as fast at 40 MHz.
 const CLOCK_MHZ: u32 = 44;
 const SIFS_US: u32 = 10;
 const SLOT_US: u32 = 20;
 const TIMEOUT_US: u32 = 64;
+/// Shorter, like in the initial values and in Linux.
+const CTS_TIMEOUT_US: u32 = 48;
 
 const QUEUES: u32 = 8;
 const QUEUE_PSPOLL: u32 = 1;
@@ -85,11 +87,88 @@ fn us(n: u64) {
 }
 
 /// 2.4 GHz channel number to frequency in MHz.
-pub fn frequency(channel: u8) -> Option<u32> {
+fn frequency(channel: u8) -> Option<u32> {
     match channel {
         1..=13 => Some(2407 + 5 * u32::from(channel)),
         14 => Some(2484),
         _ => None,
+    }
+}
+
+/// Where the second 20 MHz are, if they are used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Second {
+    Above,
+    Below,
+}
+
+/// 20 or 40 MHz to listen and send on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Channel {
+    number: u8,
+    second: Option<Second>,
+}
+
+impl Default for Channel {
+    fn default() -> Self {
+        Channel {
+            number: 1,
+            second: None,
+        }
+    }
+}
+
+impl Channel {
+    /// 20 MHz.
+    pub fn new(number: u8) -> Option<Self> {
+        frequency(number)?;
+        Some(Channel {
+            number,
+            second: None,
+        })
+    }
+
+    /// 40 MHz, if both halves are channels that may be used everywhere.
+    pub fn widen(self, second: Second) -> Option<Self> {
+        let other = match second {
+            Second::Above => self.number + 4,
+            Second::Below => self.number.checked_sub(4)?,
+        };
+        let usable = 1..=13;
+        (usable.contains(&self.number) && usable.contains(&other)).then_some(Channel {
+            second: Some(second),
+            ..self
+        })
+    }
+
+    pub fn is_wide(self) -> bool {
+        self.second.is_some()
+    }
+
+    pub(crate) fn second(self) -> Option<Second> {
+        self.second
+    }
+
+    /// Of the half where beacons are.
+    pub(crate) fn primary(self) -> u32 {
+        frequency(self.number).expect("checked when created")
+    }
+
+    pub(crate) fn center(self) -> u32 {
+        match self.second {
+            None => self.primary(),
+            Some(Second::Above) => self.primary() + 10,
+            Some(Second::Below) => self.primary() - 10,
+        }
+    }
+
+    /// Of the other half.
+    pub(crate) fn extension(self) -> u32 {
+        2 * self.center() - self.primary()
+    }
+
+    pub(crate) fn clock_mhz(self) -> u32 {
+        CLOCK_MHZ << u32::from(self.is_wide())
     }
 }
 
@@ -114,26 +193,28 @@ fn iq_correction(power_i: u32, power_q: u32, product: i32) -> Option<(u32, u32)>
 }
 
 impl<T: Transport> Chip<T> {
-    /// Brings the radio up on `freq` and starts receiving.
-    pub fn start_radio(&mut self, eeprom: &Eeprom, freq: u32) -> Result<(), Error> {
+    /// Brings the radio up on a channel and starts receiving.
+    pub fn start_radio(&mut self, eeprom: &Eeprom, channel: Channel) -> Result<(), Error> {
         self.wake()?;
         self.simple_command(WMI_FLUSH_RECV)?;
-        self.reset_radio(eeprom, freq, true)?;
+        self.reset_radio(eeprom, channel, true)?;
         self.set_mode()?;
         self.simple_command(WMI_ATH_INIT)?;
         self.simple_command(WMI_START_RECV)?;
         self.start_receive()
     }
 
-    /// Moves a running radio to another frequency.
-    pub fn tune(&mut self, eeprom: &Eeprom, freq: u32) -> Result<(), Error> {
+    /// Moves a running radio to another channel.
+    pub fn tune(&mut self, eeprom: &Eeprom, channel: Channel) -> Result<(), Error> {
         self.simple_command(WMI_DISABLE_INTR)?;
         self.simple_command(WMI_DRAIN_TXQ_ALL)?;
         self.simple_command(WMI_STOP_RECV)?;
-        if let Err(e) = self.change_channel(eeprom, freq) {
+        if channel.is_wide() != self.channel.is_wide() {
+            self.reset_radio(eeprom, channel, false)?;
+        } else if let Err(e) = self.change_channel(eeprom, channel) {
             log::warn!("quick channel change failed ({e}), resetting the radio");
-            self.reset_radio(eeprom, freq, false)?;
-            self.change_channel(eeprom, freq)?;
+            self.reset_radio(eeprom, channel, false)?;
+            self.change_channel(eeprom, channel)?;
         }
         self.load_ani()?;
         self.simple_command(WMI_START_RECV)?;
@@ -187,8 +268,9 @@ impl<T: Transport> Chip<T> {
         self.clear(AR_STA_ID1, AR_STA_ID1_PWR_SAV)
     }
 
-    fn reset_radio(&mut self, eeprom: &Eeprom, freq: u32, init: bool) -> Result<(), Error> {
+    fn reset_radio(&mut self, eeprom: &Eeprom, channel: Channel, init: bool) -> Result<(), Error> {
         let modal = eeprom.modal();
+        self.channel = channel;
         self.wake()?;
 
         let antenna = self.read(AR_DEF_ANTENNA)?.max(1);
@@ -223,14 +305,14 @@ impl<T: Transport> Chip<T> {
         }
         self.set(AR_GPIO_INPUT_EN_VAL, AR_GPIO_JTAG_DISABLE)?;
 
-        self.write_initial_values(eeprom, freq)?;
+        self.write_initial_values(eeprom)?;
 
         // Leave the subtype of management frames unmasked for CCMP.
         self.modify(AR_AES_MUTE_MASK1, |v| {
             let v = AR_AES_MUTE_MASK1_FC0_MGMT.set(v, 0xff);
             AR_AES_MUTE_MASK1_FC1_MGMT.set(v, !0x38)
         })?;
-        self.set_delta_slope(freq)?;
+        self.set_delta_slope()?;
         self.clear_spur_mitigation()?;
         self.apply_eeprom(&modal, eeprom.version().1)?;
 
@@ -258,7 +340,7 @@ impl<T: Transport> Chip<T> {
             (AR_ISR, 0xffff_ffff),
             (AR_RSSI_THR, AR_RSSI_THR_BM_THR.val(7)),
         ])?;
-        self.set_synthesizer(freq)?;
+        self.set_synthesizer()?;
 
         let masks: Vec<_> = (0..AR_NUM_DCU).map(|i| (qcu_mask(i), 1 << i)).collect();
         self.write(&masks)?;
@@ -319,13 +401,20 @@ impl<T: Transport> Chip<T> {
         ])
     }
 
-    fn write_initial_values(&mut self, eeprom: &Eeprom, freq: u32) -> Result<(), Error> {
+    fn write_initial_values(&mut self, eeprom: &Eeprom) -> Result<(), Error> {
+        let wide = self.channel.is_wide();
         self.write(&[
             (phy(0), 0x0000_0007),
             (AR_PHY_ADC_SERIAL_CTL, AR_PHY_SEL_EXTERNAL_RADIO),
             (AR_PHY_ADC_SERIAL_CTL, AR_PHY_SEL_INTERNAL_ADDAC),
         ])?;
-        self.write_table(tables::MODES_2G20.iter().copied())?;
+        self.write_table(tables::MODES_2G20.iter().map(|&(address, value)| {
+            let other = tables::MODES_2G40.iter().find(|(a, _)| *a == address);
+            match other {
+                Some(&(_, value)) if wide => (address, value),
+                _ => (address, value),
+            }
+        }))?;
         let gain = if eeprom.high_power() {
             &tables::TX_GAIN_HIGH_POWER
         } else {
@@ -347,27 +436,36 @@ impl<T: Transport> Chip<T> {
             (AR_PHY_CAL_CHAINMASK, eeprom.rx_mask().into()),
             (AR_SELFGEN_MASK, eeprom.tx_mask().into()),
         ])?;
-        self.set_power(eeprom, freq)
+        self.set_power(eeprom)
     }
 
     fn set_phy(&mut self) -> Result<(), Error> {
         let fifo = self.read(AR_PHY_TURBO)? & AR_PHY_FC_ENABLE_DAC_FIFO;
+        let (width, mac_width) = match self.channel.second {
+            None => (0, 0),
+            Some(Second::Above) => (
+                AR_PHY_FC_DYN2040_EN | AR_PHY_FC_DYN2040_PRI_CH,
+                AR_2040_JOINED_RX_CLEAR,
+            ),
+            Some(Second::Below) => (AR_PHY_FC_DYN2040_EN, AR_2040_JOINED_RX_CLEAR),
+        };
         self.write(&[
             (
                 AR_PHY_TURBO,
-                fifo | AR_PHY_FC_HT_EN
+                fifo | width
+                    | AR_PHY_FC_HT_EN
                     | AR_PHY_FC_SHORT_GI_40
                     | AR_PHY_FC_SINGLE_HT_LTF1
                     | AR_PHY_FC_WALSH,
             ),
-            (AR_2040_MODE, 0),
+            (AR_2040_MODE, mac_width),
             (AR_GTXTO, AR_GTXTO_TIMEOUT_LIMIT.val(25)),
             (AR_CST, AR_CST_TIMEOUT_LIMIT.val(15)),
         ])
     }
 
-    fn set_delta_slope(&mut self, freq: u32) -> Result<(), Error> {
-        let coeff = (100 << 24) / freq;
+    fn set_delta_slope(&mut self) -> Result<(), Error> {
+        let coeff = (100 << 24) / self.channel.center();
         let (exp, man) = delta_slope(coeff);
         self.modify(AR_PHY_TIMING3, |v| {
             AR_PHY_TIMING3_DSC_MAN.set(AR_PHY_TIMING3_DSC_EXP.set(v, exp), man)
@@ -468,11 +566,16 @@ impl<T: Transport> Chip<T> {
                 AR_PHY_TX_END_DATA_START.set(v, m.tx_frame_to_data_start())
             })?;
         }
+        if minor >= 3 && self.channel.is_wide() {
+            self.modify(AR_PHY_SETTLING, |v| {
+                AR_PHY_SETTLING_SWITCH.set(v, m.switch_settling_40mhz())
+            })?;
+        }
         Ok(())
     }
 
-    fn set_power(&mut self, eeprom: &Eeprom, freq: u32) -> Result<(), Error> {
-        let p = Power::new(eeprom, freq);
+    fn set_power(&mut self, eeprom: &Eeprom) -> Result<(), Error> {
+        let p = Power::new(eeprom, self.channel);
         self.modify(AR_PHY_TPCRG1, |v| {
             let v = AR_PHY_TPCRG1_NUM_PD_GAIN.set(v, p.gain_count - 1);
             let v = AR_PHY_TPCRG1_PD_GAIN_1.set(v, p.gains[0]);
@@ -495,7 +598,6 @@ impl<T: Transport> Chip<T> {
         // Lowest byte first.
         let rates = |v: [u32; 4]| v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24;
         let (cck, ofdm, ht) = (p.cck, p.ofdm, p.ht20);
-        // Rates 7 to 9 are for 40 MHz, which is not used.
         writes.extend([
             (AR_PHY_POWER_TX_RATE1, rates([ofdm[0]; 4])),
             (AR_PHY_POWER_TX_RATE2, rates(ofdm)),
@@ -512,6 +614,22 @@ impl<T: Transport> Chip<T> {
             // No per-packet power control.
             (AR_PHY_POWER_TX_RATE_MAX, 63),
         ]);
+        if let Some(wide) = p.wide {
+            let ht = wide.ht40;
+            writes.extend([
+                (AR_PHY_POWER_TX_RATE7, rates([ht[0], ht[1], ht[2], ht[3]])),
+                (AR_PHY_POWER_TX_RATE8, rates([ht[4], ht[5], ht[6], ht[7]])),
+                (
+                    AR_PHY_POWER_TX_RATE9,
+                    rates([
+                        wide.duplicate,
+                        wide.duplicate,
+                        wide.extension_cck,
+                        wide.extension_ofdm,
+                    ]),
+                ),
+            ]);
+        }
         self.write(&writes)
     }
 
@@ -521,7 +639,8 @@ impl<T: Transport> Chip<T> {
         })
     }
 
-    fn set_synthesizer(&mut self, freq: u32) -> Result<(), Error> {
+    fn set_synthesizer(&mut self) -> Result<(), Error> {
+        let freq = self.channel.center();
         let keep = self.read(AR9280_PHY_SYNTH_CONTROL)? & !0x3fff_ffff;
         let japan = if freq == 2484 {
             AR_PHY_CCK_TX_CTRL_JAPAN
@@ -577,17 +696,16 @@ impl<T: Transport> Chip<T> {
     }
 
     fn set_timing(&mut self) -> Result<(), Error> {
+        let clock = self.channel.clock_mhz();
         self.write(&[
-            (AR_D_GBL_IFS_SIFS, (SIFS_US - 2) * CLOCK_MHZ),
-            (AR_D_GBL_IFS_SLOT, SLOT_US * CLOCK_MHZ),
+            (AR_D_GBL_IFS_SIFS, (SIFS_US - 2) * clock),
+            (AR_D_GBL_IFS_SLOT, SLOT_US * clock),
         ])?;
+        self.modify(AR_TIME_OUT, |v| AR_TIME_OUT_ACK.set(v, TIMEOUT_US * clock))?;
         self.modify(AR_TIME_OUT, |v| {
-            AR_TIME_OUT_ACK.set(v, TIMEOUT_US * CLOCK_MHZ)
+            AR_TIME_OUT_CTS.set(v, CTS_TIMEOUT_US * clock)
         })?;
-        // Longer than the ACK timeout, as a workaround for early CTS timeouts.
-        let cts = TIMEOUT_US + 48 - SIFS_US - SLOT_US;
-        self.modify(AR_TIME_OUT, |v| AR_TIME_OUT_CTS.set(v, cts * CLOCK_MHZ))?;
-        self.modify(AR_USEC, |v| AR_USEC_USEC.set(v, CLOCK_MHZ - 1))
+        self.modify(AR_USEC, |v| AR_USEC_USEC.set(v, clock - 1))
     }
 
     fn init_dma(&mut self) -> Result<(), Error> {
@@ -676,7 +794,8 @@ impl<T: Transport> Chip<T> {
         self.write(&[(AR9285_AN_RF2G3, compensation)])
     }
 
-    fn change_channel(&mut self, eeprom: &Eeprom, freq: u32) -> Result<(), Error> {
+    fn change_channel(&mut self, eeprom: &Eeprom, channel: Channel) -> Result<(), Error> {
+        self.channel = channel;
         self.write(&[(AR_PHY_RFBUS_REQ, AR_PHY_RFBUS_REQ_EN)])?;
         self.poll(
             AR_PHY_RFBUS_GRANT,
@@ -685,11 +804,11 @@ impl<T: Transport> Chip<T> {
             "RF bus grant",
         )?;
         self.set_phy()?;
-        self.set_synthesizer(freq)?;
-        self.set_power(eeprom, freq)?;
+        self.set_synthesizer()?;
+        self.set_power(eeprom)?;
         us(self.synthesizer_delay()?);
         self.write(&[(AR_PHY_RFBUS_REQ, 0)])?;
-        self.set_delta_slope(freq)?;
+        self.set_delta_slope()?;
         self.clear_spur_mitigation()
     }
 
@@ -821,6 +940,24 @@ mod tests {
     ];
 
     /// Values computed with OpenBSD's `ar5008_calib_iq`.
+    #[test]
+    fn wide_channels() {
+        let wide = |n, second| Channel::new(n).unwrap().widen(second);
+        let c = wide(11, Second::Below).unwrap();
+        assert_eq!((c.primary(), c.center(), c.extension()), (2462, 2452, 2442));
+        let c = wide(1, Second::Above).unwrap();
+        assert_eq!((c.primary(), c.center(), c.extension()), (2412, 2422, 2432));
+        assert_eq!((c.clock_mhz(), c.is_wide()), (88, true));
+        for (n, second) in [(4, Second::Below), (10, Second::Above), (14, Second::Below)] {
+            assert_eq!(wide(n, second), None);
+        }
+        assert_eq!(Channel::new(0), None);
+        assert_eq!(Channel::new(6).unwrap().center(), 2437);
+        for (address, _) in tables::MODES_2G40 {
+            assert!(tables::MODES_2G20.iter().any(|(a, _)| *a == address));
+        }
+    }
+
     #[test]
     fn iq_corrections() {
         for (measured, expected) in IQ_CASES {

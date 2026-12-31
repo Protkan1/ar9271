@@ -7,7 +7,6 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use ar9271_core::eeprom::Eeprom;
-use ar9271_core::radio;
 use ar9271_core::station::{self, Offer, Station, StationError};
 use ar9271_core::usb::{Adapter, Error};
 use ar9271_core::wpa;
@@ -205,7 +204,12 @@ fn keep_online(bridge: &mut Bridge, mut network: Network, secret: &Secret) {
     let mut announced = false;
     let mut failures = 0;
     let mut delay = RETRY_FIRST;
+    // 40 MHz need cleaner air, so they get one chance.
+    let mut narrow = false;
     while !stopped() {
+        if narrow && let Some(ht) = &mut network.heard.beacon.high_throughput {
+            ht.second = None;
+        }
         match join(&network, secret.key, Offer::FULL, false) {
             Ok(Ok((mut station, eeprom))) => {
                 let started = Instant::now();
@@ -217,8 +221,7 @@ fn keep_online(bridge: &mut Bridge, mut network: Network, secret: &Secret) {
                     told.and_then(|()| bridge.tell(Kind::Up, &[]))
                         .map_err(Lost::Bridge)
                 };
-                let channel = network.heard.channel;
-                let result = up.and_then(|()| serve(&mut station, bridge, &eeprom, channel));
+                let result = up.and_then(|()| serve(&mut station, bridge, &eeprom));
                 log::info!("{:?} {:?}", station.counters(), station.tx_counters());
                 if matches!(result, Err(Lost::Network(_)))
                     && let Err(e) = station.log_state()
@@ -228,6 +231,8 @@ fn keep_online(bridge: &mut Bridge, mut network: Network, secret: &Secret) {
                 finish(station.leave());
                 if started.elapsed() > STABLE {
                     delay = RETRY_FIRST;
+                } else {
+                    narrow = true;
                 }
                 failures = 0;
                 match result {
@@ -247,7 +252,10 @@ fn keep_online(bridge: &mut Bridge, mut network: Network, secret: &Secret) {
                 let _ = bridge.tell(Kind::Problem, why.as_bytes());
                 return;
             }
-            Ok(Err(_)) => failures += 1,
+            Ok(Err(_)) => {
+                narrow = true;
+                failures += 1;
+            }
             Err(e) => {
                 log::error!("{e}");
                 println!("HATA: {e}");
@@ -272,12 +280,7 @@ fn keep_online(bridge: &mut Bridge, mut network: Network, secret: &Secret) {
 }
 
 /// Moves frames both ways until it is stopped or something fails.
-fn serve(
-    station: &mut Station<Adapter>,
-    bridge: &mut Bridge,
-    eeprom: &Eeprom,
-    channel: u8,
-) -> Result<(), Lost> {
+fn serve(station: &mut Station<Adapter>, bridge: &mut Bridge, eeprom: &Eeprom) -> Result<(), Lost> {
     let mut last_frame = Instant::now();
     let mut last_restart = Instant::now();
     while !stopped() {
@@ -286,9 +289,7 @@ fn serve(
                 "Modem {} ms duyulmadı, telsiz yeniden başlatılıyor.",
                 station.silence().as_millis()
             );
-            station
-                .restart_radio(eeprom, radio::frequency(channel).unwrap())
-                .map_err(Lost::Network)?;
+            station.restart_radio(eeprom).map_err(Lost::Network)?;
             last_restart = Instant::now();
         }
         for _ in 0..BATCH {
@@ -299,7 +300,7 @@ fn serve(
             let frame = match bridge.next().map_err(Lost::Bridge)? {
                 Some((Kind::Frame, frame)) => frame,
                 Some((Kind::Scan, _)) => {
-                    look_around(station, bridge, eeprom, channel)?;
+                    look_around(station, bridge, eeprom)?;
                     break;
                 }
                 Some(_) => continue,
@@ -336,14 +337,11 @@ fn look_around(
     station: &mut Station<Adapter>,
     bridge: &mut Bridge,
     eeprom: &Eeprom,
-    channel: u8,
 ) -> Result<(), Lost> {
     let network = |e: Error| Lost::Network(e.into());
     station.suspend().map_err(Lost::Network)?;
     let list = listen(station.chip(), eeprom, SHORT_DWELL, false).map_err(network)?;
-    station
-        .resume(eeprom, radio::frequency(channel).unwrap())
-        .map_err(Lost::Network)?;
+    station.resume(eeprom).map_err(Lost::Network)?;
     for heard in &list {
         let nearby = Nearby::from(heard).to_bytes();
         bridge.tell(Kind::Nearby, &nearby).map_err(Lost::Bridge)?;

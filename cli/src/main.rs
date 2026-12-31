@@ -6,12 +6,17 @@ mod connect;
 mod control;
 #[cfg(target_os = "macos")]
 mod helper;
+#[cfg(target_os = "macos")]
+mod menu;
 mod net;
 #[cfg(target_os = "macos")]
 mod online;
 #[cfg(target_os = "macos")]
 mod service;
 mod speed;
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod update;
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -22,18 +27,22 @@ use std::time::{Duration, Instant};
 use ar9271_core::chip::{self, Chip};
 use ar9271_core::eeprom::Eeprom;
 use ar9271_core::firmware;
-use ar9271_core::radio;
+use ar9271_core::radio::Channel;
 use ar9271_core::rx::{Beacon, Received, Stream};
 use ar9271_core::usb::{Adapter, Error};
 
 #[cfg(target_os = "macos")]
 const USAGE: &str = "Kullanım:
+  ar9271              ana menü
   ar9271 scan         yakındaki ağları tarar
   ar9271 connect      ağ seçtirir, parolasını sorar ve bağlanır
   ar9271 disconnect   bağlantıyı keser
   ar9271 status       bağlı mı, hangi ağa
   ar9271 forget       kayıtlı bir ağı siler
   ar9271 install      kurar ya da günceller: açılışta kendiliğinden bağlanır
+  ar9271 update       yeni sürüm varsa indirir ve kurar
+  ar9271 rollback     önceki sürüme döner
+  ar9271 version      bu programın sürümü
   ar9271 uninstall    kaldırır
 Sorun ararken: ar9271 <probe|info|scan|test|connect> [-v]";
 #[cfg(not(target_os = "macos"))]
@@ -54,10 +63,19 @@ fn main() -> ExitCode {
         ["survey"] => return online::survey(),
         ["install-root"] => return service::install_root(),
         ["uninstall-root"] => return service::uninstall_root(),
+        ["rollback-root"] => return service::rollback_root(),
         _ => {}
     }
     let (command, verbose): (fn() -> Result<bool, Error>, bool) =
         match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            #[cfg(target_os = "macos")]
+            [] if menu::possible() => (menu::run, false),
+            #[cfg(target_os = "macos")]
+            ["update"] => (update::run, false),
+            #[cfg(target_os = "macos")]
+            ["rollback"] => (service::rollback, false),
+            #[cfg(unix)]
+            ["version"] => (update::show, false),
             ["probe"] => (probe, false),
             ["probe", "-v"] => (probe, true),
             ["info"] => (info, false),
@@ -221,7 +239,7 @@ fn start(channel: u8) -> Result<(Chip<Adapter>, Eeprom), Error> {
     chip.identify()?;
     chip.power_on()?;
     let eeprom = chip.read_eeprom()?;
-    chip.start_radio(&eeprom, radio::frequency(channel).unwrap())?;
+    chip.start_radio(&eeprom, Channel::new(channel).unwrap())?;
     Ok((chip, eeprom))
 }
 
@@ -235,7 +253,7 @@ fn listen(
     let mut networks: BTreeMap<[u8; 6], Heard> = BTreeMap::new();
     let mut stream = Stream::default();
     for channel in 1..=13 {
-        chip.tune(eeprom, radio::frequency(channel).unwrap())?;
+        chip.tune(eeprom, Channel::new(channel).unwrap())?;
         let (mut good, mut damaged) = (0, 0);
         let deadline = Instant::now() + dwell;
         while let Some(data) = chip.receive_data(deadline)? {

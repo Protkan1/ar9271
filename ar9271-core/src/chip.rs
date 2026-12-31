@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use crate::eeprom::{self, Eeprom};
 use crate::htc::{self, ConnectResponse};
+use crate::radio::Channel;
 use crate::tx::TxState;
 use crate::usb::{EP_REG_IN, EP_REG_OUT, EP_WLAN_RX, EP_WLAN_TX, Error};
 
@@ -94,6 +95,8 @@ pub struct Chip<T> {
     data_endpoints: [u8; DATA_SERVICES.len()],
     sequence: u16,
     pub(crate) tx: TxState,
+    /// What the radio is set to.
+    pub(crate) channel: Channel,
 }
 
 impl<T: Transport> Chip<T> {
@@ -120,6 +123,7 @@ impl<T: Transport> Chip<T> {
             data_endpoints,
             sequence: 0,
             tx: TxState::default(),
+            channel: Channel::default(),
         })
     }
 
@@ -139,6 +143,7 @@ impl<T: Transport> Chip<T> {
             data_endpoints: [2, 3, 4, 5, 6, 7, 8, 9],
             sequence: 0,
             tx: TxState::default(),
+            channel: Channel::default(),
         }
     }
 

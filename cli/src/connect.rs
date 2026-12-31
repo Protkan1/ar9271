@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use ar9271_core::chip::Chip;
 use ar9271_core::eeprom::{Eeprom, Mac};
-use ar9271_core::radio;
+use ar9271_core::radio::Channel;
 use ar9271_core::station::{self, Offer, Station, StationError};
 use ar9271_core::usb::{Adapter, Error};
 use ar9271_core::wpa;
@@ -68,7 +68,12 @@ pub fn join(
     println!("Bağlanılıyor...");
     let network = &network.heard;
     let (mut chip, eeprom) = start(network.channel)?;
-    chip.tune(&eeprom, radio::frequency(network.channel).unwrap())?;
+    let narrow = Channel::new(network.channel).unwrap();
+    let wide = network.beacon.second();
+    let wide = wide.filter(|_| offer.high_throughput && eeprom.has_11n_40mhz());
+    let channel = wide.and_then(|half| narrow.widen(half)).unwrap_or(narrow);
+    log::info!("{channel:?}, {:?}", network.beacon.high_throughput);
+    chip.tune(&eeprom, channel)?;
     if calibrated {
         calibrate(&mut chip)?;
     }
@@ -85,8 +90,9 @@ pub fn join(
         }
     };
     println!(
-        "BAĞLANDI ({} ms), WPA2 anahtarları kuruldu.",
-        started.elapsed().as_millis()
+        "BAĞLANDI ({} ms), WPA2 anahtarları kuruldu, {} MHz.",
+        started.elapsed().as_millis(),
+        if channel.is_wide() { 40 } else { 20 }
     );
     Ok(Ok((station, eeprom)))
 }

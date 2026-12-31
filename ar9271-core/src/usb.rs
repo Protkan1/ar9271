@@ -57,6 +57,7 @@ const REG_IN_READS: usize = 16;
 const REG_IN_READ_LEN: usize = 64;
 const WLAN_READS: usize = 8;
 const WLAN_READ_LEN: usize = 16 * 1024;
+const WLAN_WRITES: usize = 8;
 const WLAN_PACKET: usize = 512;
 
 #[derive(Debug)]
@@ -158,6 +159,27 @@ impl Pipe<In> {
 }
 
 impl Pipe<Out> {
+    /// Queues a write behind at most `count` others, and reports how the
+    /// earlier ones went.
+    fn queue(&mut self, data: &[u8], count: usize) -> Result<(), (usize, TransferError)> {
+        on_pipe!(self, ep => {
+            while ep.pending() > 0 {
+                let full = ep.pending() >= count;
+                let timeout = if full { USB_TIMEOUT } else { Duration::ZERO };
+                match ep.wait_next_complete(timeout) {
+                    Some(done) => done.status.map_err(|e| (done.buffer.len(), e))?,
+                    None if full => {
+                        ep.cancel_all();
+                        return Err((data.len(), TransferError::Cancelled));
+                    }
+                    None => break,
+                }
+            }
+            ep.submit(data.into());
+        });
+        Ok(())
+    }
+
     fn write(&mut self, data: &[u8]) -> Result<(), TransferError> {
         on_pipe!(self, ep => ep.transfer_blocking(data.into(), USB_TIMEOUT).status)
     }
@@ -368,14 +390,13 @@ impl Transport for Adapter {
     }
 
     fn send_data(&mut self, packet: &[u8]) -> Result<(), Error> {
-        let failed = |e| {
-            log::error!("writing {} bytes: {e}", packet.len());
-            Error::Transfer("write WLAN TX", e)
-        };
-        self.wlan_out.write(packet).map_err(failed)?;
         // Only a short packet ends a transfer.
-        if packet.len().is_multiple_of(WLAN_PACKET) {
-            self.wlan_out.write(&[]).map_err(failed)?;
+        let empty = packet.len().is_multiple_of(WLAN_PACKET).then_some(&[][..]);
+        for data in [packet].into_iter().chain(empty) {
+            self.wlan_out.queue(data, WLAN_WRITES).map_err(|(len, e)| {
+                log::error!("writing {len} bytes: {e}");
+                Error::Transfer("write WLAN TX", e)
+            })?;
         }
         Ok(())
     }

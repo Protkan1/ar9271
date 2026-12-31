@@ -13,10 +13,11 @@
   - **Neden bulundu (31.12.2026):** aynı adaptör aynı modemde Linux'la 57 Mbps veriyor. `tools/kayit.sh` ile Linux'un USB trafiği kaydedildi: modem tekil çerçeveleri 1 ya da 6 Mbps ile yolluyor, hızlı olanların hepsi toplu gönderim (A-MPDU). Bu sürücü toplu gönderim teklifini (ADDBA) reddediyordu.
   - Toplu gönderim artık kabul ediliyor, sırası karışan çerçeveler `reorder.rs` ile diziliyor. **Aynı modemde 0,7 yerine 40,0 Mbps**, 34426 çerçevede ve 100 pingde sıfır kayıp (31.12.2026).
   - Başka bir erişim noktasında (tekil çerçeveleri de hızlı yollayan) eski haliyle 9,1-13,0 Mbps, %0 ping kaybı.
-  - Sonraya kalan: 40 MHz, gönderirken toplu gönderim.
-- **Aşama 7: yazıldı, gerçek macOS'ta adaptörsüz denendi (31.12.2026).** `ar9271 install` ve `ar9271 uninstall`.
+- **Aşama 6: sürüyor.** 40 MHz (iki yanındaki kanal da kullanılıyorsa), 802.11n ile gönderme, gönderirken paket demetleri. Bir Linux kaydıyla karşılaştırıldı: 40 MHz radyo, frekans ve güç registerları aynı; 20 MHz yazmaları değişmedi. Donanımda henüz denenmedi. 40 MHz ile bağlantı bir dakikadan önce koparsa 20 MHz'e dönülüyor.
+  - `ar9271` tek başına menüyü açıyor (`menu.rs`). Güncelleme (`update.rs`): menü açılınca GitHub sürümlerine bakılıyor, indirme ve kurma yalnızca istenince. `rollback` önceki sürüme internetsiz dönüyor. Sürüm yayınlamak: `Cargo.toml`'daki numarayı artırıp ana dala göndermek.
+- **Aşama 7: geçti (31.12.2026).** Mac yeniden başlayınca kendiliğinden bağlanıyor. `ar9271 install` ve `ar9271 uninstall`.
   - Komutlar: `scan`, `connect`, `disconnect`, `status`, `forget`. Hizmetle yalnızca yöneticilerin açabildiği bir soket üzerinden konuşuyorlar. Birden çok ağ kaydedilebiliyor. Bağlıyken tarama bağlantıyı koparmadan yapılıyor (donanımda henüz denenmedi).
-  - macOS açılış sırasında `ipconfig set` ile kurulan servisi siliyor ve arabirimi kapatıyor (`flags=8802`). Program bunu izliyor, 10-15 saniyede yeniden açıp ayarlıyor. Aynı durum testte oluşturuldu ve düzeldi, yeniden başlatmayla henüz denenmedi.
+  - macOS açılış sırasında `ipconfig set` ile kurulan servisi siliyor ve arabirimi kapatıyor (`flags=8802`). Program bunu izliyor, 10-15 saniyede yeniden açıp ayarlıyor. Yeniden başlatmayla doğrulandı.
   - launchd `daemon`u root olarak başlatıyor; sürücü `nobody` kullanıcısıyla çalışıyor. Adaptör ya da ağ yoksa bekliyor, 4 başarısız denemeden sonra Mac'e kendi kartını geri veriyor.
   - Wi-Fi anahtarı yalnızca root'un okuyabildiği bir dosyada. System Anahtar Zinciri denendi: `security` programına güvenmesi gerektiği için her kullanıcı okuyabiliyordu.
 - Aşama 4 yığını Linux'un ağ yığınına karşı sanal ağ kartıyla denendi: DHCP, ping, DNS, HTTP; %0, %1 ve %5 paket kaybıyla.
@@ -37,7 +38,7 @@
 - Gönderme gücü: OpenBSD'nin C kodu ile aynı sahte çipte karşılaştırıldı, 14 kanalın hepsinde register değerleri aynı. OpenBSD'nin üst ölçüm noktası yerine alttakini okuyan hatası karşılaştırmada düzeltildi (Linux doğrusunu yapıyor).
 - Güç 16 dBm ile sınırlı: 4 dBi antenle 20 dBm EIRP. Kazanç tablosu Linux'un yeni sürümü.
 - CCMP: IEEE 802.11 test vektörü. WPA2 anahtarları: Python ile ayrıca hesaplandı. Bağlanma, kayıp çerçeve, tekrar saldırısı, yanlış cevaplar: sahte erişim noktasıyla test ediliyor.
-- Desteklenmeyenler: gizli ağ, WPA3, TKIP, 802.11n (Aşama 6).
+- Desteklenmeyenler: gizli ağ, WPA3, TKIP.
 
 ## Aşama 2 nasıl doğrulandı
 - OpenBSD'nin C kodu ile bu kod aynı sahte çipte çalıştırıldı, register yazmaları karşılaştırıldı: açılış ve kanal değiştirmede 914 yazmadan 3'ü farklı.

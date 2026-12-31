@@ -422,11 +422,38 @@ fn the_service_comes_and_goes() {
     assert_eq!(ask(Kind::Forget, b"test network").0, Kind::Done);
     assert!(run("status").contains("kayıtlı ağ yok"));
 
+    // Another version, and back to the one before.
+    let installed = "/Library/PrivilegedHelperTools/ar9271";
+    let previous = "/Library/PrivilegedHelperTools/ar9271.previous";
+    assert!(!Path::new(previous).exists());
+    let other = std::env::temp_dir().join("ar9271-other");
+    let mut bytes = std::fs::read(program).unwrap();
+    bytes.extend(b"other");
+    std::fs::copy(program, &other).unwrap();
+    std::fs::write(&other, &bytes).unwrap();
+    let as_root = |program: &Path, command: &str| {
+        let (mut child, mut stream) = bridge::as_root(program, &[command]).unwrap();
+        bridge::write_record(&mut stream, Kind::Network, &[]).unwrap();
+        assert!(child.wait().unwrap().success(), "{command}");
+    };
+    let same = |a: &str, b: &Path| std::fs::read(a).unwrap() == std::fs::read(b).unwrap();
+    as_root(&other, "install-root");
+    assert!(same(installed, &other) && same(previous, program));
+    for (now, before) in [(program, &*other), (&*other, program)] {
+        as_root(Path::new(installed), "rollback-root");
+        assert!(same(installed, now) && same(previous, before));
+        // No network is left to start the driver for.
+        wait_for("service after going back", || {
+            run("status").contains("kayıtlı ağ yok")
+        });
+    }
+
     let (mut child, _stream) = bridge::as_root(program, &["uninstall-root"]).unwrap();
     assert!(child.wait().unwrap().success());
     assert!(!processes().contains("Tools/ar9271"));
     assert!(!Path::new("/Library/PrivilegedHelperTools/ar9271").exists());
     assert!(!Path::new("/Library/LaunchDaemons/io.github.ar9271.plist").exists());
+    assert!(!Path::new(previous).exists());
     assert!(!Path::new(key).exists());
     assert!(std::fs::symlink_metadata("/usr/local/bin/ar9271").is_err());
 }

@@ -32,6 +32,7 @@ const MODAL_LEN: usize = 68;
 const CAP_2GHZ: u8 = 0x02;
 /// Set when 802.11n is *disabled*.
 const CAP_NO_11N_2GHZ_20: u8 = 0x20;
+const CAP_NO_11N_2GHZ_40: u8 = 0x08;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EepromError {
@@ -108,6 +109,10 @@ impl Eeprom {
 
     pub fn has_11n_20mhz(&self) -> bool {
         self.bytes[6] & CAP_NO_11N_2GHZ_20 == 0
+    }
+
+    pub fn has_11n_40mhz(&self) -> bool {
+        self.bytes[6] & CAP_NO_11N_2GHZ_40 == 0
     }
 
     pub fn regulatory_domain(&self) -> u16 {
@@ -193,6 +198,13 @@ impl Modal {
     }
     pub fn tx_frame_to_pa_on(&self) -> u32 {
         self.0[29].into()
+    }
+    /// Extra power for 40 MHz, in half dB.
+    pub fn power_40mhz(&self) -> u32 {
+        self.0[30].into()
+    }
+    pub fn switch_settling_40mhz(&self) -> u32 {
+        self.0[33].into()
     }
     pub fn bsw_atten(&self) -> u32 {
         self.0[31].into()

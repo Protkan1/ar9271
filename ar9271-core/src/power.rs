@@ -19,6 +19,7 @@
 //! Transmit power: calibration curves and targets from the EEPROM.
 
 use crate::eeprom::Eeprom;
+use crate::radio::Channel;
 
 /// Highest power per rate, in half dBm. 16 dBm leaves room for a 4 dBi
 /// antenna under the 20 dBm EIRP limit that ETSI countries have at 2.4 GHz.
@@ -53,6 +54,17 @@ pub struct Power {
     /// For 6 to 24, 36, 48 and 54 Mbps.
     pub ofdm: [u32; 4],
     pub ht20: [u32; 8],
+    pub wide: Option<Wide>,
+}
+
+/// More register values for 40 MHz.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Wide {
+    pub ht40: [u32; 8],
+    /// The same frame on both halves.
+    pub duplicate: u32,
+    pub extension_cck: u32,
+    pub extension_ofdm: u32,
 }
 
 fn interpolate(x: i32, (x1, y1): (i32, i32), (x2, y2): (i32, i32)) -> i32 {
@@ -104,9 +116,10 @@ impl Curve<'_> {
 }
 
 impl Power {
-    pub fn new(eeprom: &Eeprom, freq: u32) -> Self {
+    pub fn new(eeprom: &Eeprom, channel: Channel) -> Self {
         let bytes = eeprom.bytes();
-        let bin = freq as i32 - 2300;
+        let to_bin = |freq: u32| freq as i32 - 2300;
+        let bin = to_bin(channel.center());
         let modal = eeprom.modal();
 
         let mask = modal.xpd_gain();
@@ -137,7 +150,8 @@ impl Power {
             overlap as i32,
         );
 
-        let targets = |start: usize, len: usize| {
+        let targets = |start: usize, len: usize, freq: u32| {
+            let bin = to_bin(freq);
             let table = &bytes[start..][..TARGETS * len];
             let entry = |i: usize| &table[i * len..][..len];
             let (lo, hi) = around(bin, (0..TARGETS).map(|i| entry(i)[0]));
@@ -150,9 +164,28 @@ impl Power {
                 (target.min(LIMIT) + TABLE_OFFSET).clamp(0, REGISTER_MAX) as u32
             }
         };
-        let cck = targets(TARGETS_START, LEGACY_LEN);
-        let ofdm = targets(TARGETS_START + TARGETS * LEGACY_LEN, LEGACY_LEN);
-        let ht20 = targets(TARGETS_START + 2 * TARGETS * LEGACY_LEN, HT_LEN);
+        const CCK: usize = TARGETS_START;
+        const OFDM: usize = CCK + TARGETS * LEGACY_LEN;
+        const HT20: usize = OFDM + TARGETS * LEGACY_LEN;
+        const HT40: usize = HT20 + TARGETS * HT_LEN;
+        let primary = channel.primary();
+        let cck = targets(CCK, LEGACY_LEN, primary);
+        let ofdm = targets(OFDM, LEGACY_LEN, primary);
+        let ht20 = targets(HT20, HT_LEN, primary);
+        let wide = channel.is_wide().then(|| {
+            let ht40 = targets(HT40, HT_LEN, channel.center());
+            let more = if eeprom.version().1 >= 2 {
+                modal.power_40mhz()
+            } else {
+                2
+            };
+            Wide {
+                ht40: std::array::from_fn(|rate| (ht40(rate) + more).min(REGISTER_MAX as u32)),
+                duplicate: ht40(0),
+                extension_cck: targets(CCK, LEGACY_LEN, channel.extension())(0),
+                extension_ofdm: targets(OFDM, LEGACY_LEN, channel.extension())(0),
+            }
+        });
         Power {
             overlap,
             gains,
@@ -162,6 +195,7 @@ impl Power {
             cck: std::array::from_fn(cck),
             ofdm: std::array::from_fn(ofdm),
             ht20: std::array::from_fn(ht20),
+            wide,
         }
     }
 }
@@ -243,6 +277,7 @@ fn detector_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::radio::Second;
 
     #[test]
     fn neighbours() {
@@ -267,14 +302,20 @@ mod tests {
             words[1] ^= u16::from_le_bytes(old) ^ u16::from_le_bytes(new);
         };
         let eeprom = Eeprom::parse(&words).unwrap();
-        for freq in [2412, 2442, 2472, 2484] {
-            Power::new(&eeprom, freq);
+        for number in [1, 7, 13, 14] {
+            let channel = Channel::new(number).unwrap();
+            Power::new(&eeprom, channel);
+            for second in [Second::Above, Second::Below] {
+                if let Some(channel) = channel.widen(second) {
+                    assert!(Power::new(&eeprom, channel).wide.is_some());
+                }
+            }
         }
         for at in CAL_START..376 {
             set(&mut words, at, 0x60);
         }
         let eeprom = Eeprom::parse(&words).unwrap();
-        let p = Power::new(&eeprom, 2442);
+        let p = Power::new(&eeprom, Channel::new(7).unwrap());
         assert_eq!((p.cck, p.ofdm, p.ht20), ([42; 4], [42; 4], [42; 8]));
     }
 }

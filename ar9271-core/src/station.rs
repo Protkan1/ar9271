@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 use crate::ccmp::{self, CcmpError, RxKey, TxKey};
 use crate::chip::{Chip, Transport};
 use crate::eeprom::{Eeprom, Mac};
+use crate::radio::Channel;
 use crate::regs::AR_D_GBL_IFS_SLOT;
 use crate::reorder::Reorder;
-use crate::rx::{Beacon, Received, Stream};
-use crate::tx::{self, TxCounters};
+use crate::rx::{Beacon, HighThroughput, Received, Stream};
+use crate::tx::{self, MAX_IN_FLIGHT, Rates, TxCounters};
 use crate::usb::Error;
 use crate::wpa::{self, Action, ETHERTYPE_EAPOL, RSN_BODY, Supplicant, Unsupported};
 
@@ -51,7 +52,6 @@ const CAPABILITY_PRIVACY: u16 = 0x0010;
 const CAPABILITY_SHORT_PREAMBLE: u16 = 0x0020;
 const CAPABILITY_SHORT_SLOT: u16 = 0x0400;
 const SHORT_SLOT_US: u32 = 9;
-const CLOCK_MHZ: u32 = 44;
 
 const FC_ACTION: u8 = 0xd0;
 const BLOCK_ACK: u8 = 3;
@@ -63,21 +63,33 @@ const STATUS_DECLINED: u16 = 37;
 const IMMEDIATE: u16 = 0x0002;
 const DELBA_FROM_SENDER: u16 = 0x0800;
 const TIDS: usize = 8;
+/// Window of 64 frames for TID 0, without A-MSDUs, like Linux.
+const WINDOW: u16 = 64;
+/// How often to ask whether we may send bundles, and how long to wait.
+const BUNDLE_REQUESTS: u8 = 3;
+const BUNDLE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Frames without a transmit status before bundles are given up.
+const TOO_MANY_UNKNOWN: u64 = 48;
+
+/// All ordinary data, and our own frames, which stay out of the bundles.
+const TID_DATA: u8 = 0;
+const TID_CONTROL: u8 = 7;
 
 /// WMM information element, version 1, no power saving.
 const MULTIMEDIA: [u8; 7] = [0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00];
-/// 802.11n capabilities, as Linux describes this chip, but for 20 MHz only:
-/// no power saving, short guard interval, one space-time coded stream,
-/// bundles of up to 64 KB, MCS 0 to 7.
-const HIGH_THROUGHPUT: [u8; 26] = {
+/// 802.11n capabilities, as Linux describes this chip: no power saving,
+/// short guard interval, one space-time coded stream, bundles of up to
+/// 64 KB, MCS 0 to 7.
+const fn high_throughput(wide: bool) -> [u8; 26] {
     let mut b = [0; 26];
-    b[0] = 0x2c;
-    b[1] = 0x01;
+    // 40 MHz, also with short guard interval, and 802.11b rates there.
+    b[0] = if wide { 0x6e } else { 0x2c };
+    b[1] = if wide { 0x11 } else { 0x01 };
     b[2] = 0x1b;
     b[3] = 0xff;
     b[15] = 0x01;
     b
-};
+}
 
 const REASON_LEAVING: u16 = 3;
 const SNAP: [u8; 6] = [0xaa, 0xaa, 0x03, 0, 0, 0];
@@ -150,6 +162,8 @@ pub struct Counters {
     pub received: u64,
     /// Frames to us that the access point sent and that never arrived.
     pub lost: u64,
+    /// Frames of the access point to us over 40 MHz.
+    pub wide: u64,
     /// Frames of any sender that failed their checksum.
     pub damaged: u64,
     pub undecryptable: u64,
@@ -164,7 +178,8 @@ pub struct Offer {
     pub basic_rates: bool,
     /// Wi-Fi Multimedia, which 802.11n builds on.
     pub multimedia: bool,
-    /// 802.11n, one stream of 20 MHz, with frames in bundles. Some access
+    /// 802.11n, one stream, with frames in bundles. Uses 40 MHz if the radio
+    /// is set to them. Some access
     /// points send single frames at 1 or 6 Mbps, whatever the signal.
     pub high_throughput: bool,
 }
@@ -197,8 +212,23 @@ struct Activity {
     largest_sent: usize,
 }
 
+/// Whether our own frames go out in bundles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bundling {
+    Never,
+    /// Requests sent so far, and when.
+    Asking(u8, Option<Instant>),
+    /// With the number of frames whose fate was unknown at the start.
+    On(u64),
+}
+
 pub struct Station<T> {
     chip: Chip<T>,
+    channel: Channel,
+    bundling: Bundling,
+    /// Sequence number that the firmware gives the next frame of TID 0,
+    /// known only until bundling starts.
+    next_sequence: u16,
     own: Mac,
     network: Beacon,
     offer: Offer,
@@ -270,7 +300,15 @@ impl<T: Transport> Station<T> {
             return Err((e, chip));
         }
         let rsn = network.rsn.clone().unwrap();
+        let bundling = if offer.high_throughput && network.high_throughput.is_some() {
+            Bundling::Asking(0, None)
+        } else {
+            Bundling::Never
+        };
         let mut station = Station {
+            channel: chip.channel,
+            bundling,
+            next_sequence: 0,
             supplicant: Supplicant::new(master_key, own, network.bssid, rsn, random),
             chip,
             own,
@@ -334,7 +372,7 @@ impl<T: Transport> Station<T> {
             }
         };
         log::info!("associated, capabilities {capabilities:#06x}");
-        self.chip.create_peer(bssid, &rates)?;
+        self.chip.create_peer(bssid, &self.rates()?)?;
         self.association = id;
         self.network.capabilities = capabilities;
         self.identify()?;
@@ -359,12 +397,38 @@ impl<T: Transport> Station<T> {
         Ok(())
     }
 
+    fn rates(&self) -> Result<Rates, StationError> {
+        let legacy = common_rates(&self.network.rates).ok_or(StationError::Rates)?;
+        let ht = self.network.high_throughput;
+        let ht = ht.filter(|_| self.offer.high_throughput);
+        let wide = self.channel.is_wide() && self.network.second() == self.channel.second();
+        let short_guard = if wide {
+            HighThroughput::SHORT_GUARD_40
+        } else {
+            HighThroughput::SHORT_GUARD_20
+        };
+        let has = |ht: HighThroughput, mcs: &u8| ht.rates & 1 << mcs != 0;
+        Ok(Rates {
+            legacy,
+            high_throughput: ht
+                .map_or(Vec::new(), |ht| (0..8).filter(|mcs| has(ht, mcs)).collect()),
+            wide,
+            short_guard: ht.is_some_and(|ht| ht.capabilities & short_guard != 0),
+        })
+    }
+
+    /// Whether frames carry a TID, as 802.11n requires.
+    fn has_quality(&self) -> bool {
+        self.offer.high_throughput && self.network.high_throughput.is_some()
+    }
+
     /// Tells the MAC about the association.
     fn identify(&mut self) -> Result<(), Error> {
         self.chip.set_bss(self.network.bssid, self.association)?;
         if self.network.capabilities & CAPABILITY_SHORT_SLOT != 0 {
+            let clock = self.channel.clock_mhz();
             self.chip
-                .write(&[(AR_D_GBL_IFS_SLOT, SHORT_SLOT_US * CLOCK_MHZ)])?;
+                .write(&[(AR_D_GBL_IFS_SLOT, SHORT_SLOT_US * clock)])?;
         }
         Ok(())
     }
@@ -375,9 +439,9 @@ impl<T: Transport> Station<T> {
     }
 
     /// Restarts a radio that went silent, without leaving the network.
-    pub fn restart_radio(&mut self, eeprom: &Eeprom, frequency: u32) -> Result<(), StationError> {
+    pub fn restart_radio(&mut self, eeprom: &Eeprom) -> Result<(), StationError> {
         self.log_state()?;
-        self.resume(eeprom, frequency)?;
+        self.resume(eeprom)?;
         log::info!("radio restarted");
         Ok(())
     }
@@ -395,9 +459,12 @@ impl<T: Transport> Station<T> {
     }
 
     /// Goes back to the network's channel, whatever the radio did.
-    pub fn resume(&mut self, eeprom: &Eeprom, frequency: u32) -> Result<(), StationError> {
-        self.chip.tune(eeprom, frequency)?;
+    pub fn resume(&mut self, eeprom: &Eeprom) -> Result<(), StationError> {
+        self.chip.tune(eeprom, self.channel)?;
         self.chip.forget_pending();
+        if let Bundling::On(unknown) = &mut self.bundling {
+            *unknown = self.chip.tx_counters().unknown;
+        }
         self.identify()?;
         self.stream = Stream::default();
         self.last_beacon = Instant::now();
@@ -408,7 +475,8 @@ impl<T: Transport> Station<T> {
     fn send_null(&mut self, flags: u8) -> Result<(), StationError> {
         let bssid = self.network.bssid;
         let frame = header([FC_NULL, TO_DS | flags], bssid, self.own, bssid);
-        Ok(self.chip.send_data(&frame, self.network.protection)?)
+        let protect = self.network.protection;
+        Ok(self.chip.send_data(&frame, TID_CONTROL, false, protect)?)
     }
 
     /// Writes everything that may explain a problem to the log.
@@ -471,7 +539,7 @@ impl<T: Transport> Station<T> {
         }
         element(48, &RSN_BODY);
         if self.offer.high_throughput {
-            element(45, &HIGH_THROUGHPUT);
+            element(45, &high_throughput(self.channel.is_wide()));
         }
         if self.offer.multimedia {
             element(221, &MULTIMEDIA);
@@ -580,6 +648,7 @@ impl<T: Transport> Station<T> {
             rate.damaged += 1;
         } else {
             rate.good += 1;
+            self.counters.wide += u64::from(rx.wide);
             rate.retried += u32::from(f[1] & RETRY != 0);
         }
     }
@@ -608,6 +677,7 @@ impl<T: Transport> Station<T> {
             self.counters.signal_dbm = rx.signal_dbm;
             if let Some(beacon) = Beacon::parse(&frame) {
                 self.network.protection = beacon.protection;
+                self.follow(beacon.high_throughput)?;
             }
             return Ok(None);
         }
@@ -626,6 +696,84 @@ impl<T: Transport> Station<T> {
             _ if to_us && Some(kind) == wanted => Ok(Some(body.to_vec())),
             _ => Ok(None),
         }
+    }
+
+    /// The access point may stop using 40 MHz when neighbours need them.
+    fn follow(&mut self, now: Option<HighThroughput>) -> Result<(), StationError> {
+        let (Some(known), Some(now)) = (&mut self.network.high_throughput, now) else {
+            return Ok(());
+        };
+        if self.channel.is_wide() && known.second != now.second {
+            log::info!("the network now has its second half: {:?}", now.second);
+            known.second = now.second;
+            // The peer exists only after the association.
+            if self.association != 0 {
+                let rates = self.rates()?;
+                self.chip.set_rates(&rates)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Asks the access point whether it takes bundles from us.
+    fn ask_to_bundle(&mut self) -> Result<(), StationError> {
+        let Bundling::Asking(asked, since) = self.bundling else {
+            return Ok(());
+        };
+        if since.is_some_and(|t| t.elapsed() < BUNDLE_TIMEOUT) {
+            return Ok(());
+        }
+        if asked == BUNDLE_REQUESTS {
+            log::info!("no answer about bundles");
+            self.bundling = Bundling::Never;
+            return Ok(());
+        }
+        let asked = asked + 1;
+        let [p0, p1] = (IMMEDIATE | u16::from(TID_DATA) << 2 | WINDOW << 6).to_le_bytes();
+        let [s0, s1] = (self.next_sequence << 4).to_le_bytes();
+        let request = [BLOCK_ACK, ADDBA_REQUEST, asked, p0, p1, 0, 0, s0, s1];
+        self.send_management(FC_ACTION, &request)?;
+        self.bundling = Bundling::Asking(asked, Some(Instant::now()));
+        Ok(())
+    }
+
+    fn bundle_answer(
+        &mut self,
+        token: u8,
+        status: u16,
+        parameters: u16,
+    ) -> Result<(), StationError> {
+        let expected = matches!(self.bundling, Bundling::Asking(asked, Some(_)) if asked == token);
+        if !expected || parameters >> 2 & 0x0f != u16::from(TID_DATA) {
+            return Ok(());
+        }
+        let window = usize::from(parameters >> 6);
+        // The firmware does not know about smaller windows.
+        let fits = window == 0 || window >= MAX_IN_FLIGHT;
+        log::info!("answer about bundles: status {status}, window {window}");
+        if status == 0 && fits {
+            self.chip.bundle(TID_DATA, true)?;
+            self.bundling = Bundling::On(self.chip.tx_counters().unknown);
+            Ok(())
+        } else if status == 0 {
+            self.stop_bundles()
+        } else {
+            self.bundling = Bundling::Never;
+            Ok(())
+        }
+    }
+
+    /// Goes back to single frames, for as long as we are connected.
+    fn stop_bundles(&mut self) -> Result<(), StationError> {
+        const REASON_UNSPECIFIED: [u8; 2] = [1, 0];
+        if matches!(self.bundling, Bundling::On(_)) {
+            self.chip.bundle(TID_DATA, false)?;
+        }
+        self.bundling = Bundling::Never;
+        let [p0, p1] = (DELBA_FROM_SENDER | u16::from(TID_DATA) << 12).to_le_bytes();
+        let [r0, r1] = REASON_UNSPECIFIED;
+        self.send_management(FC_ACTION, &[BLOCK_ACK, DELBA, p0, p1, r0, r1])?;
+        Ok(())
     }
 
     /// Opens and closes block acknowledgement sessions.
@@ -652,11 +800,19 @@ impl<T: Transport> Station<T> {
                 let reply = [BLOCK_ACK, ADDBA_RESPONSE, token, s0, s1, p0, p1, t0, t1];
                 self.send_management(FC_ACTION, &reply)?;
             }
+            [BLOCK_ACK, ADDBA_RESPONSE, token, s0, s1, p0, p1, ..] => {
+                let status = u16::from_le_bytes([s0, s1]);
+                self.bundle_answer(token, status, u16::from_le_bytes([p0, p1]))?;
+            }
             [BLOCK_ACK, DELBA, p0, p1, ..] => {
                 let parameters = u16::from_le_bytes([p0, p1]);
                 let tid = usize::from(parameters >> 12);
                 if parameters & DELBA_FROM_SENDER != 0 && tid < TIDS {
                     self.close(tid)?;
+                } else if tid == usize::from(TID_DATA) && matches!(self.bundling, Bundling::On(_)) {
+                    log::info!("the access point wants no more bundles");
+                    self.chip.bundle(TID_DATA, false)?;
+                    self.bundling = Bundling::Never;
                 }
             }
             _ => {}
@@ -848,7 +1004,7 @@ impl<T: Transport> Station<T> {
         frame.extend(self.own.0);
         frame.extend(ETHERTYPE_EAPOL.to_be_bytes());
         frame.extend(reply);
-        self.transmit(&frame, protected)?;
+        self.transmit(&frame, protected, TID_CONTROL)?;
         self.answers += 1;
 
         if let Some(key) = pairwise {
@@ -870,25 +1026,41 @@ impl<T: Transport> Station<T> {
     /// Whether `send` would not have to wait. Nothing is received while it
     /// does, so callers with much to send should ask first.
     pub fn has_room(&mut self) -> Result<bool, StationError> {
-        Ok(self.chip.has_room()?)
+        let room = self.chip.has_room()?;
+        if let Bundling::On(before) = self.bundling
+            && self.chip.tx_counters().unknown - before >= TOO_MANY_UNKNOWN
+        {
+            log::warn!("bundles get stuck, back to single frames");
+            self.stop_bundles()?;
+        }
+        Ok(room)
     }
 
     /// Sends an Ethernet frame, encrypted.
     pub fn send(&mut self, ethernet: &[u8]) -> Result<(), StationError> {
-        self.transmit(ethernet, true)
+        self.ask_to_bundle()?;
+        self.transmit(ethernet, true, TID_DATA)
     }
 
-    fn transmit(&mut self, ethernet: &[u8], protect: bool) -> Result<(), StationError> {
+    fn transmit(&mut self, ethernet: &[u8], protect: bool, tid: u8) -> Result<(), StationError> {
         assert!(ethernet.len() >= ETHERNET_HEADER, "short Ethernet frame");
         let to = Mac(ethernet[..6].try_into().unwrap());
-        let header = header([FC_DATA, TO_DS], self.network.bssid, self.own, to);
+        let mut header = header([FC_DATA, TO_DS], self.network.bssid, self.own, to);
+        if self.has_quality() {
+            header[0] |= QOS;
+            header.extend([tid, 0]);
+        }
+        // The chip wants the body aligned to four bytes.
+        let alignment = header.len().next_multiple_of(4) - header.len();
         let mut body = [&SNAP, &ethernet[12..]].concat();
-        if protect && tx::fills_packet(header.len() + body.len() + ccmp::OVERHEAD) {
+        let len = header.len() + alignment + body.len();
+        if protect && tx::fills_packet(len + ccmp::OVERHEAD) {
             // Padding after the end of the packet inside, which has its own
             // length, as in short Ethernet frames.
             body.extend([0; 4]);
         }
-        let frame = if protect {
+        let header_len = header.len();
+        let mut frame = if protect {
             self.tx_key
                 .as_mut()
                 .and_then(|key| key.protect(&header, &body))
@@ -896,9 +1068,16 @@ impl<T: Transport> Station<T> {
         } else {
             [header, body].concat()
         };
+        frame.splice(header_len..header_len, vec![0; alignment]);
         self.activity.last_sent = Some(Instant::now());
         self.activity.largest_sent = self.activity.largest_sent.max(frame.len());
-        Ok(self.chip.send_data(&frame, self.network.protection)?)
+        let bundled = tid == TID_DATA && matches!(self.bundling, Bundling::On(_));
+        self.chip
+            .send_data(&frame, tid, bundled, self.network.protection)?;
+        if tid == TID_DATA {
+            self.next_sequence = (self.next_sequence + 1) % 4096;
+        }
+        Ok(())
     }
 
     /// Unpredictable number for the caller's own protocols.
@@ -955,6 +1134,7 @@ fn header(control: [u8; 2], to: Mac, from: Mac, third: Mac) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::htc::{self, Message};
+    use crate::radio::Second;
     use crate::wpa::tests::Authenticator;
 
     const AP: Mac = Mac([2, 0, 0, 0, 0, 2]);
@@ -980,6 +1160,11 @@ mod tests {
         beacons: bool,
         full_offer: bool,
         actions: Vec<Vec<u8>>,
+        /// Data headers of the firmware: kind and TID.
+        kinds: Vec<(u8, u8)>,
+        /// Keep the statuses to itself.
+        silent: bool,
+        wide: bool,
     }
 
     impl FakeAp {
@@ -1000,6 +1185,9 @@ mod tests {
                 beacons: true,
                 full_offer: false,
                 actions: Vec::new(),
+                kinds: Vec::new(),
+                silent: false,
+                wide: false,
             }
         }
 
@@ -1078,7 +1266,7 @@ mod tests {
                     if self.full_offer {
                         want[12..16].copy_from_slice(&[0x82, 0x84, 0x8b, 0x96]);
                         want.extend([45, 26]);
-                        want.extend(HIGH_THROUGHPUT);
+                        want.extend(high_throughput(self.wide));
                         want.extend([221, 7]);
                         want.extend(MULTIMEDIA);
                     }
@@ -1090,19 +1278,28 @@ mod tests {
                         self.eapol(&first);
                     }
                 }
-                FC_DATA => self.heard_data(frame),
+                FC_DATA => self.heard_data(frame, 24),
+                0x88 => {
+                    assert_eq!(frame[26..28], [0, 0]);
+                    let mut frame = frame.to_vec();
+                    frame.drain(26..28);
+                    let (_, tid) = self.kinds.last().unwrap();
+                    assert_eq!(frame[24..26], [*tid, 0]);
+                    self.heard_data(&frame, 26);
+                }
+                FC_NULL => {}
                 FC_DEAUTH => {}
                 FC_ACTION => self.actions.push(body.to_vec()),
                 other => panic!("frame type {other:#x}"),
             }
         }
 
-        fn heard_data(&mut self, frame: &[u8]) {
+        fn heard_data(&mut self, frame: &[u8], header: usize) {
             let protected = frame[1] & PROTECTED != 0;
             let body = if protected {
-                self.keys.as_mut().unwrap().1.open(frame, 24).unwrap()
+                self.keys.as_mut().unwrap().1.open(frame, header).unwrap()
             } else {
-                frame[24..].to_vec()
+                frame[header..].to_vec()
             };
             if body[6..8] != ETHERTYPE_EAPOL.to_be_bytes() {
                 assert!(protected);
@@ -1155,13 +1352,16 @@ mod tests {
             let (header, cookie) = match f.endpoint {
                 5 => (8, f.payload[6]),
                 6 => {
-                    assert_eq!(f.payload[..3], [2, 1, 0]);
+                    assert_eq!(f.payload[1..3], [1, 0]);
+                    self.kinds.push((f.payload[0], f.payload[3]));
                     (12, f.payload[10])
                 }
                 other => panic!("endpoint {other}"),
             };
-            self.events
-                .push_back((1, vec![0x10, 0x07, 0, 0, 1, cookie, 0x50, 1]));
+            if !self.silent {
+                let status = vec![0x10, 0x07, 0, 0, 1, cookie, 0x50, 1];
+                self.events.push_back((1, status));
+            }
             self.heard(&f.payload[header..]);
             Ok(())
         }
@@ -1188,6 +1388,7 @@ mod tests {
             rates: vec![0x82, 0x84, 0x8b, 0x96, 12, 18, 24, 36, 48, 72, 96, 108],
             capabilities: 0x0411,
             protection: false,
+            high_throughput: None,
         }
     }
 
@@ -1310,6 +1511,145 @@ mod tests {
         assert_eq!(station.receive(soon).unwrap().unwrap()[14], 9);
     }
 
+    fn wide_network() -> Beacon {
+        Beacon {
+            high_throughput: Some(HighThroughput {
+                capabilities: 0x19ef,
+                rates: 0xff,
+                second: Some(Second::Above),
+            }),
+            ..network()
+        }
+    }
+
+    fn join_wide(ap: impl FnOnce(&mut FakeAp)) -> Station<FakeAp> {
+        let mut fake = FakeAp::new(MASTER);
+        fake.full_offer = true;
+        fake.wide = true;
+        ap(&mut fake);
+        let mut chip = Chip::for_tests(fake);
+        chip.channel = Channel::new(6).unwrap().widen(Second::Above).unwrap();
+        let joined = Station::join(chip, STA, wide_network(), MASTER, Offer::FULL);
+        joined.map_err(|(e, _)| e).unwrap()
+    }
+
+    fn ping() -> Vec<u8> {
+        [&HOST[..], &STA.0, &[0x08, 0x00], b"ping"].concat()
+    }
+
+    fn commands(station: &Station<FakeAp>, id: u16) -> Vec<Vec<u8>> {
+        let all = station.chip.transport.wmi.iter();
+        all.filter(|w| w.0 == id).map(|w| w.1.clone()).collect()
+    }
+
+    /// Everything here is as in a recording of Linux.
+    #[test]
+    fn sends_bundles() {
+        let mut station = join_wide(|_| ());
+        let rates = commands(&station, 0x17).pop().unwrap();
+        assert_eq!(rates[..9], [1, 1, 0, 0, 0, 0, 0, 0x0e, 12]);
+        assert_eq!(rates[39..48], [8, 0, 1, 2, 3, 4, 5, 6, 7]);
+        // The handshake stays out of the data's numbering.
+        assert_eq!(station.chip.transport.kinds, [(2, 7), (2, 7)]);
+
+        station.send(&ping()).unwrap();
+        station.send(&ping()).unwrap();
+        let ap = &mut station.chip.transport;
+        assert_eq!(ap.actions, [[3, 0, 1, 2, 0x10, 0, 0, 0, 0]]);
+        // Someone else's answer, then ours.
+        ap.management(FC_ACTION, &[3, 1, 9, 0, 0, 2, 0x10, 0, 0]);
+        ap.management(FC_ACTION, &[3, 1, 1, 0, 0, 2, 0x10, 0, 0]);
+        assert_eq!(station.receive(soon()).unwrap(), None);
+        assert_eq!(commands(&station, 0x19), [[1, 0, 1, 0]]);
+        station.send(&ping()).unwrap();
+        let ap = &mut station.chip.transport;
+        assert_eq!(ap.kinds[2..], [(2, 0), (2, 0), (1, 0)]);
+        assert_eq!((ap.got.len(), ap.actions.len()), (3, 1));
+
+        // The access point ends it.
+        ap.management(FC_ACTION, &[3, 2, 0, 0, 1, 0]);
+        assert_eq!(station.receive(soon()).unwrap(), None);
+        assert_eq!(commands(&station, 0x19).last().unwrap(), &[1, 0, 0, 0]);
+        station.send(&ping()).unwrap();
+        assert_eq!(station.chip.transport.kinds.last(), Some(&(2, 0)));
+        assert_eq!(station.chip.transport.actions.len(), 1);
+    }
+
+    #[test]
+    fn lives_without_bundles() {
+        // Refused.
+        let mut station = join_wide(|_| ());
+        station.send(&ping()).unwrap();
+        let ap = &mut station.chip.transport;
+        ap.management(FC_ACTION, &[3, 1, 1, 37, 0, 2, 0x10, 0, 0]);
+        assert_eq!(station.receive(soon()).unwrap(), None);
+        assert_eq!(station.bundling, Bundling::Never);
+
+        // Never answered: asked again, with the current number.
+        let mut station = join_wide(|_| ());
+        for _ in 0..5 {
+            station.send(&ping()).unwrap();
+            if let Bundling::Asking(_, Some(since)) = &mut station.bundling {
+                *since -= BUNDLE_TIMEOUT;
+            }
+        }
+        assert_eq!(station.bundling, Bundling::Never);
+        let ap = &station.chip.transport;
+        let starts: Vec<_> = ap.actions.iter().map(|a| (a[2], a[7])).collect();
+        assert_eq!(starts, [(1, 0), (2, 0x10), (3, 0x20)]);
+        assert_eq!(ap.got.len(), 5);
+
+        // A window that the firmware would not respect.
+        let mut station = join_wide(|_| ());
+        station.send(&ping()).unwrap();
+        let ap = &mut station.chip.transport;
+        ap.management(FC_ACTION, &[3, 1, 1, 0, 0, 2, 0x02, 0, 0]);
+        assert_eq!(station.receive(soon()).unwrap(), None);
+        let ap = &station.chip.transport;
+        assert_eq!(ap.actions[1], [3, 2, 0, 0x08, 1, 0]);
+        assert!(commands(&station, 0x19).is_empty());
+    }
+
+    #[test]
+    fn stuck_bundles_are_given_up() {
+        let mut station = join_wide(|_| ());
+        station.send(&ping()).unwrap();
+        let ap = &mut station.chip.transport;
+        ap.management(FC_ACTION, &[3, 1, 1, 0, 0, 2, 0x10, 0, 0]);
+        assert_eq!(station.receive(soon()).unwrap(), None);
+        station.chip.transport.silent = true;
+        for _ in 0..2 {
+            while station.has_room().unwrap() {
+                station.send(&ping()).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(1100));
+        }
+        assert!(station.has_room().unwrap());
+        assert_eq!(station.bundling, Bundling::Never);
+        assert_eq!(commands(&station, 0x19).last().unwrap(), &[1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn follows_the_width() {
+        let mut station = join_wide(|_| ());
+        let beacon = |operation: u8| {
+            let mut body = vec![0; 12];
+            body.extend([45, 26, 0xef, 0x19, 0x17, 0xff]);
+            body.extend([0; 22]);
+            body.extend([61, 22, 6, operation]);
+            body.extend([0; 20]);
+            body
+        };
+        for (operation, flags) in [(0, 0x0c), (0x05, 0x0e)] {
+            let ap = &mut station.chip.transport;
+            ap.management(FC_BEACON, &beacon(operation));
+            assert_eq!(station.receive(soon()).unwrap(), None);
+            assert_eq!(commands(&station, 0x17).last().unwrap()[7], flags);
+        }
+        // Beacons that say nothing new change nothing.
+        assert_eq!(commands(&station, 0x17).len(), 3);
+    }
+
     fn soon() -> Instant {
         Instant::now() + Duration::from_millis(200)
     }
@@ -1355,14 +1695,15 @@ mod tests {
 
     #[test]
     fn sends_every_length() {
-        let mut station = join(FakeAp::new(MASTER)).unwrap();
-        for len in 0..=1500 {
-            let sent = [&HOST[..], &STA.0, &[8, 0], &vec![7; len]].concat();
-            station.send(&sent).unwrap();
-            let got = station.chip.transport.got.pop().unwrap();
-            let (data, padding) = got[8..].split_at(len);
-            assert_eq!(data, vec![7; len]);
-            assert!(padding.is_empty() || padding == [0; 4]);
+        for mut station in [join(FakeAp::new(MASTER)).unwrap(), join_wide(|_| ())] {
+            for len in 0..=1500 {
+                let sent = [&HOST[..], &STA.0, &[8, 0], &vec![7; len]].concat();
+                station.send(&sent).unwrap();
+                let got = station.chip.transport.got.pop().unwrap();
+                let (data, padding) = got[8..].split_at(len);
+                assert_eq!(data, vec![7; len]);
+                assert!(padding.is_empty() || padding == [0; 4]);
+            }
         }
     }
 
