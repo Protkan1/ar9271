@@ -146,6 +146,7 @@ fn router(mut bridge: Bridge, stop: Arc<AtomicBool>) {
         let mut idle = true;
         while let Some(frame) = bridge.next().unwrap() {
             idle = false;
+            println!("DEBUG {} {:02x?}", frame.len(), &frame[..frame.len().min(60)]);
             match dhcp(&frame) {
                 Some(answer) => bridge.send(&answer).unwrap(),
                 None => queues.incoming.push_back(frame),
@@ -223,6 +224,10 @@ fn macos_uses_the_bridge() {
             thread::spawn(move || router(bridge, stop))
         };
         let started = Instant::now();
+        sleep(Duration::from_secs(15));
+        println!("DEBUG {}", output("/usr/sbin/ipconfig", &["getsummary", "feth9271"]));
+        println!("DEBUG {}", output("/sbin/ifconfig", &["feth9271"]));
+        println!("DEBUG {}", output("/bin/sh", &["-c", "echo list | scutil; netstat -I feth9271; netstat -I feth9272; log show --last 1m --info --debug --predicate 'subsystem == \"com.apple.IPConfiguration\"' | tail -40"]));
         wait_for("route", || default_route().ends_with("feth9271"));
         println!("round {round}: up after {:?}", started.elapsed());
         println!("{}", output("/sbin/ifconfig", &["feth9271"]));
