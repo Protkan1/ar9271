@@ -3,6 +3,8 @@
 mod bridge;
 mod connect;
 #[cfg(target_os = "macos")]
+mod control;
+#[cfg(target_os = "macos")]
 mod helper;
 mod net;
 #[cfg(target_os = "macos")]
@@ -25,9 +27,15 @@ use ar9271_core::rx::{Beacon, Received, Stream};
 use ar9271_core::usb::{Adapter, Error};
 
 #[cfg(target_os = "macos")]
-const USAGE: &str = "Kullanım: ar9271 <probe|info|scan|test|connect> [-v]
-          ar9271 install     açılışta kendiliğinden bağlansın
-          ar9271 uninstall   bunu kaldır";
+const USAGE: &str = "Kullanım:
+  ar9271 scan         yakındaki ağları tarar
+  ar9271 connect      ağ seçtirir, parolasını sorar ve bağlanır
+  ar9271 disconnect   bağlantıyı keser
+  ar9271 status       bağlı mı, hangi ağa
+  ar9271 forget       kayıtlı bir ağı siler
+  ar9271 install      kurar ya da günceller: açılışta kendiliğinden bağlanır
+  ar9271 uninstall    kaldırır
+Sorun ararken: ar9271 <probe|info|scan|test|connect> [-v]";
 #[cfg(not(target_os = "macos"))]
 const USAGE: &str = "Kullanım: ar9271 <probe|info|scan|test> [-v]";
 
@@ -41,7 +49,9 @@ fn main() -> ExitCode {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["bridge", mac] => return helper::run(mac),
         ["daemon"] => return service::daemon(),
-        ["drive"] => return online::drive(),
+        ["drive"] => return online::drive(false),
+        ["drive", "once"] => return online::drive(true),
+        ["survey"] => return online::survey(),
         ["install-root"] => return service::install_root(),
         ["uninstall-root"] => return service::uninstall_root(),
         _ => {}
@@ -52,8 +62,18 @@ fn main() -> ExitCode {
             ["probe", "-v"] => (probe, true),
             ["info"] => (info, false),
             ["info", "-v"] => (info, true),
+            #[cfg(target_os = "macos")]
+            ["scan"] if service::installed() => (control::scan, false),
             ["scan"] => (scan, false),
             ["scan", "-v"] => (scan, true),
+            #[cfg(target_os = "macos")]
+            ["connect"] if service::installed() => (control::connect, false),
+            #[cfg(target_os = "macos")]
+            ["disconnect"] => (control::disconnect, false),
+            #[cfg(target_os = "macos")]
+            ["status"] => (control::status, false),
+            #[cfg(target_os = "macos")]
+            ["forget"] => (control::forget, false),
             #[cfg(target_os = "macos")]
             ["connect"] => (online::connect, false),
             #[cfg(target_os = "macos")]
@@ -181,8 +201,12 @@ fn info() -> Result<bool, Error> {
 
 /// Long enough for two beacons at the usual 102 ms interval.
 const DWELL: Duration = Duration::from_millis(300);
+/// For one beacon, while a connection waits.
+#[cfg(target_os = "macos")]
+const SHORT_DWELL: Duration = Duration::from_millis(120);
 
 /// A network and how well it is heard.
+#[derive(Clone)]
 struct Heard {
     beacon: Beacon,
     signal_dbm: i32,
@@ -202,13 +226,18 @@ fn start(channel: u8) -> Result<(Chip<Adapter>, Eeprom), Error> {
 }
 
 /// Listens on every channel. Networks come strongest first.
-fn listen(chip: &mut Chip<Adapter>, eeprom: &Eeprom, show: bool) -> Result<Vec<Heard>, Error> {
+fn listen(
+    chip: &mut Chip<Adapter>,
+    eeprom: &Eeprom,
+    dwell: Duration,
+    show: bool,
+) -> Result<Vec<Heard>, Error> {
     let mut networks: BTreeMap<[u8; 6], Heard> = BTreeMap::new();
     let mut stream = Stream::default();
     for channel in 1..=13 {
         chip.tune(eeprom, radio::frequency(channel).unwrap())?;
         let (mut good, mut damaged) = (0, 0);
-        let deadline = Instant::now() + DWELL;
+        let deadline = Instant::now() + dwell;
         while let Some(data) = chip.receive_data(deadline)? {
             for packet in stream.push(&data) {
                 let Some(rx) = Received::parse(&packet) else {
@@ -255,7 +284,7 @@ fn listen(chip: &mut Chip<Adapter>, eeprom: &Eeprom, show: bool) -> Result<Vec<H
 /// Stage 2: lists the networks heard.
 fn scan() -> Result<bool, Error> {
     let (mut chip, eeprom) = start(1)?;
-    let list = listen(&mut chip, &eeprom, true)?;
+    let list = listen(&mut chip, &eeprom, DWELL, true)?;
     if !list.is_empty() {
         println!("\n{:>9}  {:>5}  {:<10}  Ağ", "Sinyal", "Kanal", "Güvenlik");
     }

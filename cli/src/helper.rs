@@ -14,12 +14,12 @@ use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::bridge::{MAX_FRAME, MIN_FRAME, read_frame, write_frame};
+use crate::bridge::{Kind, MAX_FRAME, MIN_FRAME, read_record, write_record};
 
 /// Seen by macOS, and our end of the cable.
 const HOST: &str = "feth9271";
@@ -57,7 +57,11 @@ pub fn run(mac: &str) -> ExitCode {
     }
     let result = parse_mac(mac)
         .ok_or_else(|| io::Error::other("geçersiz MAC adresi"))
-        .and_then(|mac| relay(from_stdin()?, &mac));
+        .and_then(|mac| {
+            let driver = from_stdin()?;
+            let writer = Arc::new(Mutex::new(driver.try_clone()?));
+            relay(driver, &writer, &mac, |_, _| {})
+        });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -81,16 +85,25 @@ pub fn from_stdin() -> io::Result<UnixStream> {
     }
 }
 
-/// Sets the interface up and moves frames until the driver is gone.
-pub fn relay(mut driver: UnixStream, mac: &str) -> io::Result<()> {
+/// Sets the interface up and moves frames until the driver is gone. Other
+/// records from it go to `tell`.
+pub fn relay(
+    mut driver: UnixStream,
+    writer: &Arc<Mutex<UnixStream>>,
+    mac: &str,
+    mut tell: impl FnMut(Kind, &[u8]),
+) -> io::Result<()> {
     let _pair = Pair::create(mac)?;
     let mut tap = Tap::open(DRIVER)?;
 
-    let mut to_driver = driver.try_clone()?;
     let mut from_tap = tap.device.try_clone()?;
     let buffer_len = tap.buffer_len;
-    // Ready.
-    write_frame(&mut to_driver, &[])?;
+    let to_driver = writer.clone();
+    let write = move |kind, data: &[u8]| {
+        let mut stream = to_driver.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
+        write_record(&mut *stream, kind, data)
+    };
+    write(Kind::Ready, &[])?;
     thread::spawn(move || {
         let mut buffer = vec![0; buffer_len];
         loop {
@@ -101,7 +114,7 @@ pub fn relay(mut driver: UnixStream, mac: &str) -> io::Result<()> {
             };
             for frame in packets(&buffer[..len]) {
                 if (MIN_FRAME..=MAX_FRAME).contains(&frame.len())
-                    && write_frame(&mut to_driver, frame).is_err()
+                    && write(Kind::Frame, frame).is_err()
                 {
                     return;
                 }
@@ -111,18 +124,25 @@ pub fn relay(mut driver: UnixStream, mac: &str) -> io::Result<()> {
 
     let mut network = None;
     let result = loop {
-        let frame = match read_frame(&mut driver) {
-            Ok(Some(frame)) => frame,
+        let (kind, data) = match read_record(&mut driver) {
+            Ok(Some(record)) => record,
             Ok(None) | Err(_) => break Ok(()),
         };
-        if frame.is_empty() {
-            if network.is_none() {
-                network = Some((QuietCard::new(), Configuration::start()));
+        match kind {
+            Kind::Frame => {}
+            Kind::Up => {
+                if network.is_none() {
+                    network = Some((QuietCard::new(), Configuration::start()));
+                }
+                continue;
             }
-            continue;
+            _ => {
+                tell(kind, &data);
+                continue;
+            }
         }
         // A full queue drops the frame, as on any network.
-        if let Err(e) = tap.device.write(&frame)
+        if let Err(e) = tap.device.write(&data)
             && !matches!(e.raw_os_error(), Some(libc::ENOBUFS | libc::EAGAIN))
         {
             break Err(e);
@@ -131,6 +151,12 @@ pub fn relay(mut driver: UnixStream, mac: &str) -> io::Result<()> {
     // The other thread still has a copy.
     let _ = driver.shutdown(Shutdown::Both);
     result
+}
+
+/// Address of our interface, once macOS has one for it.
+pub fn address() -> Option<String> {
+    let address = system(IPCONFIG, &["getifaddr", HOST]).ok()?;
+    Some(address.trim().to_owned())
 }
 
 /// Canonical form of a unicast address, fit for a command line.

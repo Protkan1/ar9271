@@ -12,37 +12,51 @@
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, chown, symlink};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::thread::sleep;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
+use ar9271_core::rx::readable;
 use ar9271_core::station::Offer;
 use ar9271_core::usb::Error;
 
-use crate::bridge::{as_root, read_frame, write_frame};
+use crate::bridge::{Kind, as_root, read_record, write_record};
 use crate::connect::{finish, join, pick};
-use crate::helper::{Pair, from_stdin, is_root, parse_mac, relay, system};
+use crate::control::{Nearby, Secret};
+use crate::helper::{Pair, address, from_stdin, is_root, parse_mac, relay, system};
 
 const LABEL: &str = "io.github.ar9271";
 const TARGET: &str = "system/io.github.ar9271";
 const DIRECTORY: &str = "/Library/PrivilegedHelperTools";
 const PROGRAM: &str = "/Library/PrivilegedHelperTools/ar9271";
+/// So that the commands work in any folder.
+const LINK: &str = "/usr/local/bin/ar9271";
 const PLIST: &str = "/Library/LaunchDaemons/io.github.ar9271.plist";
 const LOG: &str = "/Library/Logs/ar9271.log";
-const KEY: &str = "/Library/Application Support/ar9271.key";
+const NETWORKS: &str = "/Library/Application Support/ar9271.networks";
+/// The first version's only network.
+const OLD_KEY: &str = "/Library/Application Support/ar9271.key";
+pub const SOCKET: &str = "/var/run/ar9271.sock";
 const LAUNCHCTL: &str = "/bin/launchctl";
 
+const ROOT: u32 = 0;
+const ADMIN: u32 = 80;
+const MAX_NETWORKS: usize = 32;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const SCAN_TIMEOUT: Duration = Duration::from_secs(20);
+const JOIN_TIMEOUT: Duration = Duration::from_secs(60);
+const CUT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The `nobody` user and group.
 const NOBODY: u32 = -2i32 as u32;
 const RESTART_DELAY: Duration = Duration::from_secs(5);
 /// Long enough for the driver to reset the adapter.
 const DRIVER_EXIT: Duration = Duration::from_secs(12);
-const MAX_SSID: usize = 32;
 
 /// Set by launchd's request to stop, which also cuts this stream.
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -66,32 +80,42 @@ pub fn installed() -> bool {
     Path::new(PLIST).exists()
 }
 
-/// Asks for the network, tries it, and sets the service up.
+/// Asks for the network, tries it, and sets the service up. If it is there
+/// already, only the program is replaced.
 pub fn install() -> Result<bool, Error> {
     if is_root() {
         println!("HATA: sudo olmadan çalıştırın. Gerektiğinde parolanızı kendisi sorar.");
         return Ok(false);
     }
-    if installed() {
-        println!("Zaten kurulu. Ağı değiştirmek için önce kaldırın: ar9271 uninstall");
-        return Ok(false);
-    }
-    let Some((network, key)) = pick()? else {
-        return Ok(false);
+    let update = installed();
+    let secret = if update {
+        println!("Zaten kurulu, bu sürüme güncelleniyor. Kayıtlı ağlar kalıyor.");
+        Vec::new()
+    } else {
+        let Some((network, key)) = pick()? else {
+            return Ok(false);
+        };
+        println!("\nParola deneniyor.");
+        let Ok((station, _)) = join(&network, key, Offer::FULL, false)? else {
+            return Ok(false);
+        };
+        finish(station.leave());
+        let ssid = network.heard.beacon.ssid;
+        Secret { key, ssid }.to_bytes()
     };
-    println!("\nParola deneniyor.");
-    let Some((station, _)) = join(&network, key, Offer::FULL, false)? else {
-        return Ok(false);
-    };
-    finish(station.leave());
 
     println!("\nŞimdi Wi-Fi'ın değil, bu Mac'in parolası sorulacak: kurulum için.");
-    let secret = [&key[..], &network.heard.beacon.ssid].concat();
-    let done = run_as_root("install-root", Some(&secret));
+    let done = run_as_root("install-root", &secret);
     if done {
-        println!("KURULDU: Mac her açıldığında kendiliğinden bağlanacak, şimdi de bağlanıyor.");
-        println!("  Durumu görmek için: cat {LOG}");
-        println!("  Kaldırmak için: ar9271 uninstall");
+        println!(
+            "{}: Mac her açıldığında kendiliğinden bağlanacak, şimdi de bağlanıyor.",
+            if update { "GÜNCELLENDİ" } else { "KURULDU" }
+        );
+        println!("Komutlar artık her klasörde çalışır:");
+        println!("  ar9271 scan         yakındaki ağları tarar");
+        println!("  ar9271 connect      ağ seçtirir, parolasını sorar ve bağlanır");
+        println!("  ar9271 disconnect   bağlantıyı keser");
+        println!("  ar9271 status       durumu gösterir");
     }
     Ok(done)
 }
@@ -101,18 +125,18 @@ pub fn uninstall() -> Result<bool, Error> {
         println!("Kurulu değil.");
         return Ok(false);
     }
-    let done = run_as_root("uninstall-root", None);
+    let done = run_as_root("uninstall-root", &[]);
     if done {
-        println!("KALDIRILDI: program, ayarı ve kayıtlı anahtar silindi.");
+        println!("KALDIRILDI: program, ayarı ve kayıtlı ağlar silindi.");
     }
     Ok(done)
 }
 
-fn run_as_root(command: &str, secret: Option<&[u8]>) -> bool {
+fn run_as_root(command: &str, secret: &[u8]) -> bool {
     let result = std::env::current_exe().and_then(|program| {
         let (mut child, mut stream) = as_root(&program, &[command])?;
         // Fails if sudo refused, which the exit status tells as well.
-        let _ = write_frame(&mut stream, secret.unwrap_or_default());
+        let _ = write_record(&mut stream, Kind::Network, secret);
         child.wait()
     });
     match result {
@@ -143,30 +167,34 @@ fn require_root() -> io::Result<()> {
 
 pub fn install_root() -> ExitCode {
     report(require_root().and_then(|()| {
-        let secret = read_frame(&mut from_stdin()?)?.ok_or(io::ErrorKind::UnexpectedEof)?;
-        check(&secret)?;
-        let result = set_up(&secret);
-        if result.is_err() {
-            remove();
+        let record = read_record(&mut from_stdin()?)?;
+        let Some((Kind::Network, secret)) = record else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        if installed() {
+            stop_service();
+        } else {
+            let secret = Secret::parse(&secret).ok_or(io::ErrorKind::InvalidData)?;
+            save(&[secret])?;
         }
-        result
+        set_up()
     }))
 }
 
 pub fn uninstall_root() -> ExitCode {
-    report(require_root().map(|()| remove()))
+    report(require_root().map(|()| {
+        stop_service();
+        // Each may be missing after an interrupted installation.
+        for file in [PLIST, PROGRAM, NETWORKS, OLD_KEY, LOG, SOCKET] {
+            let _ = fs::remove_file(file);
+        }
+        if fs::read_link(LINK).is_ok_and(|to| to == Path::new(PROGRAM)) {
+            let _ = fs::remove_file(LINK);
+        }
+    }))
 }
 
-/// Key, then network name.
-fn check(secret: &[u8]) -> io::Result<()> {
-    match (33..=32 + MAX_SSID).contains(&secret.len()) {
-        true => Ok(()),
-        false => Err(io::ErrorKind::InvalidData.into()),
-    }
-}
-
-fn set_up(secret: &[u8]) -> io::Result<()> {
-    write(KEY, 0o600, secret)?;
+fn set_up() -> io::Result<()> {
     // Only root can write there, so nobody else can replace what root runs.
     if !Path::new(DIRECTORY).exists() {
         fs::create_dir(DIRECTORY)?;
@@ -175,18 +203,21 @@ fn set_up(secret: &[u8]) -> io::Result<()> {
     // Copied by content, without the mark of downloaded files.
     write(PROGRAM, 0o755, &fs::read(std::env::current_exe()?)?)?;
     write(PLIST, 0o644, plist().as_bytes())?;
+    // Only for convenience.
+    if fs::symlink_metadata(LINK).is_err()
+        && let Some(folder) = Path::new(LINK).parent()
+        && let Err(e) = fs::create_dir_all(folder).and_then(|()| symlink(PROGRAM, LINK))
+    {
+        println!("UYARI: {LINK} oluşturulamadı: {e}");
+    }
     system(LAUNCHCTL, &["bootstrap", "system", PLIST]).map(drop)
 }
 
-fn remove() {
-    // Each may be missing after an interrupted installation.
+fn stop_service() {
     let _ = system(LAUNCHCTL, &["bootout", TARGET]);
-    let deadline = Instant::now() + DRIVER_EXIT;
+    let deadline = Instant::now() + CUT_TIMEOUT;
     while system(LAUNCHCTL, &["print", TARGET]).is_ok() && Instant::now() < deadline {
         sleep(Duration::from_millis(200));
-    }
-    for file in [PLIST, PROGRAM, KEY, LOG] {
-        let _ = fs::remove_file(file);
     }
 }
 
@@ -238,10 +269,356 @@ fn plist() -> String {
     )
 }
 
-fn load() -> io::Result<Vec<u8>> {
-    let secret = fs::read(KEY)?;
-    check(&secret)?;
-    Ok(secret)
+/// Each network after its length.
+fn save(networks: &[Secret]) -> io::Result<()> {
+    let mut data = Vec::new();
+    for network in networks {
+        let bytes = network.to_bytes();
+        data.push(bytes.len() as u8);
+        data.extend(bytes);
+    }
+    write(NETWORKS, 0o600, &data)?;
+    let _ = fs::remove_file(OLD_KEY);
+    Ok(())
+}
+
+fn load() -> io::Result<Vec<Secret>> {
+    let data = match fs::read(NETWORKS) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let old = Secret::parse(&fs::read(OLD_KEY)?);
+            return old
+                .map(|s| vec![s])
+                .ok_or(io::ErrorKind::InvalidData.into());
+        }
+        data => data?,
+    };
+    parse_networks(&data).ok_or(io::ErrorKind::InvalidData.into())
+}
+
+fn parse_networks(mut data: &[u8]) -> Option<Vec<Secret>> {
+    let mut networks = Vec::new();
+    while let Some((len, rest)) = data.split_first() {
+        let (network, rest) = rest.split_at_checked(usize::from(*len))?;
+        networks.push(Secret::parse(network)?);
+        data = rest;
+    }
+    Some(networks)
+}
+
+/// What the service and its commands share.
+struct Service {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    /// The preferred one first.
+    networks: Vec<Secret>,
+    /// A network that was just asked for, tried alone.
+    candidate: Option<Secret>,
+    /// How that went: its name, or the problem.
+    verdict: Option<Result<(), String>>,
+    /// Until somebody asks to connect, or the Mac starts again.
+    disconnected: bool,
+    /// Something else needs the adapter for a moment.
+    held: bool,
+    /// There is a driver.
+    running: bool,
+    joined: Option<Vec<u8>>,
+    problem: Option<String>,
+    to_driver: Option<Arc<Mutex<UnixStream>>>,
+    heard: Vec<Nearby>,
+    /// The list is complete.
+    looked: bool,
+}
+
+impl State {
+    fn remember(&mut self, network: Secret) {
+        self.networks.retain(|n| n.ssid != network.ssid);
+        self.networks.insert(0, network);
+        self.networks.truncate(MAX_NETWORKS);
+        if let Err(e) = save(&self.networks) {
+            println!("HATA: ağ kaydedilemedi: {e}");
+        }
+    }
+}
+
+impl Service {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Changes something and lets everybody look.
+    fn change(&self, f: impl FnOnce(&mut State)) {
+        f(&mut self.lock());
+        self.changed.notify_all();
+    }
+
+    /// Waits for a condition, and tells whether it came true.
+    fn wait(&self, timeout: Duration, done: impl Fn(&State) -> bool) -> bool {
+        let state = self.lock();
+        let result = self
+            .changed
+            .wait_timeout_while(state, timeout, |s| !done(s))
+            .unwrap_or_else(PoisonError::into_inner);
+        !result.1.timed_out()
+    }
+
+    /// Ends the current driver and waits until it is gone.
+    fn cut(&self) -> bool {
+        let driver = DRIVER.load(Ordering::SeqCst);
+        if driver >= 0 {
+            // SAFETY: at worst another stream of ours ends, and starts again.
+            unsafe { libc::shutdown(driver, libc::SHUT_RDWR) };
+        }
+        self.wait(CUT_TIMEOUT, |s| !s.running)
+    }
+
+    /// Keeps drivers running, whenever there is something to connect to.
+    fn run(&self) {
+        while !stopped() {
+            let mut state = self.lock();
+            let idle = |s: &State| {
+                s.held || s.candidate.is_none() && (s.disconnected || s.networks.is_empty())
+            };
+            if idle(&state) {
+                let wait = Duration::from_millis(500);
+                drop(self.changed.wait_timeout(state, wait));
+                continue;
+            }
+            let candidate = state.candidate.clone();
+            let networks = match &candidate {
+                Some(candidate) => vec![candidate.clone()],
+                None => state.networks.clone(),
+            };
+            state.running = true;
+            state.problem = None;
+            drop(state);
+
+            let result = self.session(&networks, candidate.is_some());
+            self.change(|s| {
+                if let Err(e) = result {
+                    println!("HATA: {e}");
+                    s.problem = Some(e.to_string());
+                }
+                s.running = false;
+                s.joined = None;
+                s.to_driver = None;
+                // Still there, so it was not joined.
+                if candidate.is_some() && s.candidate == candidate {
+                    s.candidate = None;
+                    let problem = s.problem.clone();
+                    s.verdict = Some(Err(problem.unwrap_or("bağlanılamadı".into())));
+                }
+            });
+            // Unless somebody waits for the next one.
+            let until = Instant::now() + RESTART_DELAY;
+            while Instant::now() < until && !stopped() && self.lock().candidate.is_none() {
+                sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    /// One run of the driver, with an interface while it is connected.
+    fn session(&self, networks: &[Secret], once: bool) -> io::Result<()> {
+        let args: &[&str] = if once { &["drive", "once"] } else { &["drive"] };
+        let (mut stream, _driver) = start(args)?;
+        for network in networks {
+            write_record(&mut stream, Kind::Network, &network.to_bytes())?;
+        }
+        write_record(&mut stream, Kind::Network, &[])?;
+        // Comes once the adapter and a network are there.
+        let mac = match read_record(&mut stream) {
+            Ok(Some((Kind::Hello, mac))) => mac,
+            Ok(Some((kind, data))) => {
+                self.heard(kind, &data);
+                return Ok(());
+            }
+            // Cut off, or it gave up.
+            Ok(None) | Err(_) => return Ok(()),
+        };
+        let mac: Vec<_> = mac.iter().map(|b| format!("{b:02x}")).collect();
+        let mac = parse_mac(&mac.join(":")).ok_or(io::ErrorKind::InvalidData)?;
+        let writer = Arc::new(Mutex::new(stream.try_clone()?));
+        self.change(|s| s.to_driver = Some(writer.clone()));
+        relay(stream.try_clone()?, &writer, &mac, |kind, data| {
+            self.heard(kind, data);
+        })
+    }
+
+    /// Something from the driver other than frames.
+    fn heard(&self, kind: Kind, data: &[u8]) {
+        self.change(|s| match kind {
+            Kind::Joined => {
+                if let Some(candidate) = s.candidate.take_if(|c| c.ssid == data) {
+                    s.remember(candidate);
+                    s.verdict = Some(Ok(()));
+                }
+                s.joined = Some(data.to_vec());
+            }
+            Kind::Problem => s.problem = Some(readable(data)),
+            Kind::Nearby if data.is_empty() => s.looked = true,
+            Kind::Nearby => {
+                if s.heard.len() < 256
+                    && let Some(mut nearby) = Nearby::parse(data)
+                {
+                    nearby.known = s.networks.iter().any(|n| n.ssid == nearby.ssid);
+                    s.heard.push(nearby);
+                }
+            }
+            _ => {}
+        });
+    }
+
+    /// Answers one command.
+    fn serve(&self, stream: &mut UnixStream) -> io::Result<()> {
+        stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
+        stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
+        let Some((kind, data)) = read_record(stream)? else {
+            return Ok(());
+        };
+        let answer = match kind {
+            Kind::Status => {
+                for network in &self.lock().networks {
+                    write_record(stream, Kind::Network, &network.ssid)?;
+                }
+                Ok(self.status())
+            }
+            Kind::Scan => self.look().and_then(|list| {
+                for nearby in list {
+                    write_record(stream, Kind::Nearby, &nearby.to_bytes())
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(String::new())
+            }),
+            Kind::Disconnect => {
+                self.change(|s| s.disconnected = true);
+                match self.cut() {
+                    true => Ok("BAĞLANTI KESİLDİ. Yeniden bağlanmak için: ar9271 connect".into()),
+                    false => Err("bağlantı kesilemedi".into()),
+                }
+            }
+            Kind::Join => {
+                let known = self
+                    .lock()
+                    .networks
+                    .iter()
+                    .find(|n| n.ssid == data)
+                    .cloned();
+                known
+                    .ok_or("bu ağ kayıtlı değil".into())
+                    .and_then(|n| self.join(n))
+            }
+            Kind::Network => Secret::parse(&data)
+                .ok_or("geçersiz ağ".into())
+                .and_then(|n| self.join(n)),
+            Kind::Forget => {
+                let mut state = self.lock();
+                state.networks.retain(|n| n.ssid != data);
+                let saved = save(&state.networks).map_err(|e| e.to_string());
+                let current = state.joined.as_ref() == Some(&data);
+                drop(state);
+                if current {
+                    self.cut();
+                }
+                saved.map(|()| "Silindi.".into())
+            }
+            _ => Err("bilinmeyen istek".into()),
+        };
+        match answer {
+            Ok(text) => write_record(stream, Kind::Done, text.as_bytes()),
+            Err(text) => write_record(stream, Kind::Problem, text.as_bytes()),
+        }
+    }
+
+    fn status(&self) -> String {
+        let state = self.lock();
+        if let Some(ssid) = &state.joined {
+            let name = readable(ssid);
+            drop(state);
+            return match address() {
+                Some(address) => format!("BAĞLI: {name}, adres {address}"),
+                None => format!("BAĞLI: {name}, adres bekleniyor"),
+            };
+        }
+        if state.disconnected {
+            return "BAĞLI DEĞİL: bağlantı kesildi. Bağlanmak için: ar9271 connect".into();
+        }
+        if state.networks.is_empty() {
+            return "BAĞLI DEĞİL: kayıtlı ağ yok. Bağlanmak için: ar9271 connect".into();
+        }
+        "BAĞLI DEĞİL: kayıtlı ağlar ve adaptör aranıyor".into()
+    }
+
+    fn join(&self, network: Secret) -> Result<String, String> {
+        let name = readable(&network.ssid);
+        self.change(|s| {
+            s.verdict = None;
+            s.candidate = Some(network);
+        });
+        // The current one, if any. The next one tries the new network.
+        let driver = DRIVER.load(Ordering::SeqCst);
+        if driver >= 0 {
+            // SAFETY: as in `cut`.
+            unsafe { libc::shutdown(driver, libc::SHUT_RDWR) };
+        }
+        let answered = self.wait(CUT_TIMEOUT + JOIN_TIMEOUT, |s| s.verdict.is_some());
+        let mut state = self.lock();
+        match state.verdict.take().filter(|_| answered) {
+            Some(Ok(())) => {
+                state.disconnected = false;
+                Ok(format!("BAĞLANDI: {name}. Ağ kaydedildi."))
+            }
+            Some(Err(problem)) => Err(problem),
+            None => {
+                state.candidate = None;
+                Err("bağlanma çok uzun sürdü".into())
+            }
+        }
+    }
+
+    fn look(&self) -> Result<Vec<Nearby>, String> {
+        let (joined, to_driver) = {
+            let mut state = self.lock();
+            state.heard.clear();
+            state.looked = false;
+            (state.joined.is_some(), state.to_driver.clone())
+        };
+        if joined && let Some(driver) = to_driver {
+            let asked = driver
+                .lock()
+                .map_err(|_| io::ErrorKind::BrokenPipe.into())
+                .and_then(|mut d| write_record(&mut *d, Kind::Scan, &[]));
+            if asked.is_ok() && self.wait(SCAN_TIMEOUT, |s| s.looked) {
+                return Ok(std::mem::take(&mut self.lock().heard));
+            }
+            return Err("tarama bitmedi, yeniden deneyin".into());
+        }
+        self.change(|s| s.held = true);
+        let result = match self.cut() {
+            true => self.survey().map_err(|e| e.to_string()),
+            false => Err("adaptör meşgul".into()),
+        };
+        let mut state = self.lock();
+        state.held = false;
+        self.changed.notify_all();
+        result?;
+        match state.looked {
+            true => Ok(std::mem::take(&mut state.heard)),
+            false => Err(state.problem.take().unwrap_or("tarama başarısız".into())),
+        }
+    }
+
+    /// Looks for networks while nothing is connected.
+    fn survey(&self) -> io::Result<()> {
+        let (mut stream, _driver) = start(&["survey"])?;
+        stream.set_read_timeout(Some(SCAN_TIMEOUT))?;
+        while let Some((kind, data)) = read_record(&mut stream)? {
+            self.heard(kind, &data);
+        }
+        Ok(())
+    }
 }
 
 /// What launchd runs.
@@ -255,52 +632,65 @@ pub fn daemon() -> ExitCode {
         unsafe { libc::signal(signal, handler as libc::sighandler_t) };
     }
     Pair::destroy();
-    let secret = match load() {
-        Ok(secret) => secret,
-        Err(e) => {
-            println!("HATA: anahtar okunamadı: {e}");
-            // Starting again would not help.
-            return ExitCode::SUCCESS;
+    let networks = load().unwrap_or_else(|e| {
+        println!("HATA: kayıtlı ağlar okunamadı: {e}");
+        Vec::new()
+    });
+    let service = Arc::new(Service {
+        state: Mutex::new(State {
+            networks,
+            ..State::default()
+        }),
+        changed: Condvar::new(),
+    });
+    match listen() {
+        Ok(listener) => {
+            let service = service.clone();
+            thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    // Somebody who hung up needs no answer.
+                    let _ = service.serve(&mut stream);
+                }
+            });
         }
-    };
-    while !stopped() {
-        if let Err(e) = session(&secret) {
-            println!("HATA: {e}");
-        }
-        let until = Instant::now() + RESTART_DELAY;
-        while Instant::now() < until && !stopped() {
-            sleep(Duration::from_millis(100));
-        }
+        Err(e) => println!("HATA: komutlar çalışmayacak: {e}"),
     }
+    service.run();
+    let _ = fs::remove_file(SOCKET);
     ExitCode::SUCCESS
 }
 
-/// One run of the driver, with an interface while it is connected.
-fn session(secret: &[u8]) -> io::Result<()> {
-    let (mut stream, theirs) = UnixStream::pair()?;
+/// Only administrators can open it, from the first moment on.
+fn listen() -> io::Result<UnixListener> {
+    let _ = fs::remove_file(SOCKET);
+    // SAFETY: no preconditions. No other thread runs yet.
+    let mask = unsafe { libc::umask(0o177) };
+    let listener = UnixListener::bind(SOCKET);
+    // SAFETY: as above.
+    unsafe { libc::umask(mask) };
+    let listener = listener?;
+    chown(SOCKET, Some(ROOT), Some(ADMIN))?;
+    fs::set_permissions(SOCKET, Permissions::from_mode(0o660))?;
+    Ok(listener)
+}
+
+/// Starts this program without privileges, connected to the stream.
+fn start(args: &[&str]) -> io::Result<(UnixStream, Driver)> {
+    let (stream, theirs) = UnixStream::pair()?;
     let driver = Command::new(PROGRAM)
-        .arg("drive")
+        .args(args)
         .env_clear()
         .current_dir("/")
         .uid(NOBODY)
         .gid(NOBODY)
         .stdin(Stdio::from(OwnedFd::from(theirs)))
         .spawn()?;
-    // Dropped in reverse order: the stream closes last.
-    let _driver = Driver(driver);
+    let driver = Driver(driver);
     DRIVER.store(stream.as_raw_fd(), Ordering::SeqCst);
     if stopped() {
-        return Ok(());
+        return Err(io::ErrorKind::Interrupted.into());
     }
-    write_frame(&mut stream, secret)?;
-    // Comes once the adapter and the network are there.
-    let Some(hello) = read_frame(&mut stream)? else {
-        return Ok(());
-    };
-    let mac = hello.get(..6).ok_or(io::ErrorKind::InvalidData)?;
-    let mac: Vec<_> = mac.iter().map(|b| format!("{b:02x}")).collect();
-    let mac = parse_mac(&mac.join(":")).ok_or(io::ErrorKind::InvalidData)?;
-    relay(stream.try_clone()?, &mac)
+    Ok((stream, driver))
 }
 
 /// Dropping it stops the process, gently at first.
@@ -330,10 +720,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn secrets() {
-        assert!(check(&[0; 33]).is_ok());
-        assert!(check(&[0; 64]).is_ok());
-        assert!(check(&[0; 32]).is_err());
-        assert!(check(&[0; 65]).is_err());
+    fn saved_networks() {
+        let mut data = vec![33];
+        data.extend([1; 33]);
+        data.push(64);
+        data.extend([2; 64]);
+        let networks = parse_networks(&data).unwrap();
+        assert_eq!(networks.len(), 2);
+        assert_eq!(networks[1].ssid, [2; 32]);
+        for len in 1..data.len() {
+            assert_eq!(parse_networks(&data[..len]).is_some(), len == 34);
+        }
+        assert!(parse_networks(&[]).is_some_and(|n| n.is_empty()));
     }
 }

@@ -24,6 +24,8 @@ const BEACON_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long to stay away from firmware events while waiting for frames.
 const EVENT_INTERVAL: Duration = Duration::from_millis(5);
 
+const SUSPEND_TIMEOUT: Duration = Duration::from_millis(100);
+
 const FC_ASSOC_REQUEST: u8 = 0x00;
 const FC_ASSOC_RESPONSE: u8 = 0x10;
 const FC_BEACON: u8 = 0x80;
@@ -34,11 +36,13 @@ const FC_DEAUTH: u8 = 0xc0;
 const FC_DATA: u8 = 0x08;
 const TYPE_MASK: u8 = 0x0c;
 const NO_DATA: u8 = 0x40;
+const FC_NULL: u8 = FC_DATA | NO_DATA;
 const QOS: u8 = 0x80;
 const TO_DS: u8 = 0x01;
 const FROM_DS: u8 = 0x02;
 const MORE_FRAGMENTS: u8 = 0x04;
 const RETRY: u8 = 0x08;
+const ASLEEP: u8 = 0x10;
 const PROTECTED: u8 = 0x40;
 const MANAGEMENT_HEADER: usize = 24;
 
@@ -373,11 +377,38 @@ impl<T: Transport> Station<T> {
     /// Restarts a radio that went silent, without leaving the network.
     pub fn restart_radio(&mut self, eeprom: &Eeprom, frequency: u32) -> Result<(), StationError> {
         self.log_state()?;
+        self.resume(eeprom, frequency)?;
+        log::info!("radio restarted");
+        Ok(())
+    }
+
+    /// Asks the access point to keep our frames, so that the radio can visit
+    /// other channels. `resume` must follow.
+    pub fn suspend(&mut self) -> Result<(), StationError> {
+        self.send_null(ASLEEP)?;
+        // Until it is on the air.
+        let deadline = Instant::now() + SUSPEND_TIMEOUT;
+        while self.chip.has_pending() && Instant::now() < deadline {
+            self.chip.poll_events(deadline)?;
+        }
+        Ok(())
+    }
+
+    /// Goes back to the network's channel, whatever the radio did.
+    pub fn resume(&mut self, eeprom: &Eeprom, frequency: u32) -> Result<(), StationError> {
         self.chip.tune(eeprom, frequency)?;
         self.chip.forget_pending();
         self.identify()?;
-        log::info!("radio restarted");
-        Ok(())
+        self.stream = Stream::default();
+        self.last_beacon = Instant::now();
+        self.send_null(0)
+    }
+
+    /// A frame that only tells whether we are asleep.
+    fn send_null(&mut self, flags: u8) -> Result<(), StationError> {
+        let bssid = self.network.bssid;
+        let frame = header([FC_NULL, TO_DS | flags], bssid, self.own, bssid);
+        Ok(self.chip.send_data(&frame, self.network.protection)?)
     }
 
     /// Writes everything that may explain a problem to the log.

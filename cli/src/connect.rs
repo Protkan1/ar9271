@@ -11,7 +11,7 @@ use ar9271_core::station::{self, Offer, Station, StationError};
 use ar9271_core::usb::{Adapter, Error};
 use ar9271_core::wpa;
 
-use crate::{Heard, listen, start};
+use crate::{DWELL, Heard, listen, start};
 
 const CALIBRATION_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -26,7 +26,7 @@ pub struct Network {
 pub fn pick() -> Result<Option<(Network, [u8; 32])>, Error> {
     println!("Ağlar aranıyor...");
     let (mut chip, eeprom) = start(1)?;
-    let mut list = listen(&mut chip, &eeprom, true)?;
+    let mut list = listen(&mut chip, &eeprom, DWELL, true)?;
     // Nobody reads the adapter while the user types, so leave it idle.
     chip.cold_reset()?.reconnect()?;
 
@@ -49,28 +49,22 @@ pub fn pick() -> Result<Option<(Network, [u8; 32])>, Error> {
     )))
 }
 
-/// The strongest usable network of this name.
+/// Everything heard nearby, strongest first, and the adapter's address.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn find(ssid: &[u8]) -> Result<Option<Network>, Error> {
+pub fn nearby() -> Result<(Vec<Heard>, Mac), Error> {
     let (mut chip, eeprom) = start(1)?;
-    let list = listen(&mut chip, &eeprom, false)?;
+    let list = listen(&mut chip, &eeprom, DWELL, false)?;
     chip.cold_reset()?.reconnect()?;
-    let found = list
-        .into_iter()
-        .find(|n| n.beacon.ssid == ssid && station::check(&n.beacon).is_ok());
-    Ok(found.map(|heard| Network {
-        heard,
-        own: eeprom.mac(),
-    }))
+    Ok((list, eeprom.mac()))
 }
 
-/// Joins a network. Failures are already told.
+/// Joins a network, or tells why that failed.
 pub fn join(
     network: &Network,
     master_key: [u8; 32],
     offer: Offer,
     calibrated: bool,
-) -> Result<Option<(Station<Adapter>, Eeprom)>, Error> {
+) -> Result<Result<(Station<Adapter>, Eeprom), String>, Error> {
     println!("Bağlanılıyor...");
     let network = &network.heard;
     let (mut chip, eeprom) = start(network.channel)?;
@@ -84,17 +78,17 @@ pub fn join(
         Ok(station) => station,
         Err((e, chip)) => {
             log::error!("join: {e}, {:?}", chip.tx_counters());
-            println!("HATA: {}", explain(&e));
-            println!("  Gönderilen: {:?}", chip.tx_counters());
+            let why = explain(&e);
+            println!("HATA: {why}");
             finish(chip);
-            return Ok(None);
+            return Ok(Err(why));
         }
     };
     println!(
         "BAĞLANDI ({} ms), WPA2 anahtarları kuruldu.",
         started.elapsed().as_millis()
     );
-    Ok(Some((station, eeprom)))
+    Ok(Ok((station, eeprom)))
 }
 
 /// Corrects the receiver with the help of whatever is on the air.
@@ -147,8 +141,14 @@ fn choose(list: Vec<Heard>) -> Option<Heard> {
             n.channel
         );
     }
+    let n = ask_number("Ağ numarası: ", usable.len())?;
+    usable.into_iter().nth(n)
+}
+
+/// Position in a list of `count`, which the user sees numbered from 1.
+pub fn ask_number(question: &str, count: usize) -> Option<usize> {
     loop {
-        print!("Ağ numarası: ");
+        print!("{question}");
         let _ = stdout().flush();
         let mut line = String::new();
         if !stdin().read_line(&mut line).is_ok_and(|n| n > 0) {
@@ -156,16 +156,16 @@ fn choose(list: Vec<Heard>) -> Option<Heard> {
             return None;
         }
         if let Ok(n) = line.trim().parse::<usize>()
-            && (1..=usable.len()).contains(&n)
+            && (1..=count).contains(&n)
         {
-            return usable.into_iter().nth(n - 1);
+            return Some(n - 1);
         }
-        println!("1 ile {} arasında bir numara yazın.", usable.len());
+        println!("1 ile {count} arasında bir numara yazın. Vazgeçmek için Control + C.");
     }
 }
 
 /// Asks for the password on the terminal, without showing or logging it.
-fn ask_key(ssid: &[u8]) -> Option<[u8; 32]> {
+pub fn ask_key(ssid: &[u8]) -> Option<[u8; 32]> {
     loop {
         let password = match rpassword::prompt_password("Wi-Fi parolası (yazarken görünmez): ") {
             Ok(p) if !p.is_empty() => p,

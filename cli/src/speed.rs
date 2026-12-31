@@ -50,7 +50,7 @@ pub fn test() -> Result<bool, Error> {
     for (name, offer) in VARIANTS {
         println!("\n--- {name}");
         log::info!("variant {name}");
-        let Some((station, eeprom)) = join(&network, key, offer, false)? else {
+        let Ok((station, eeprom)) = join(&network, key, offer, false)? else {
             results.push((name, 0.0, false));
             continue;
         };
