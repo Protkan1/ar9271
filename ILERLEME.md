@@ -15,10 +15,11 @@
   - Başka bir erişim noktasında (tekil çerçeveleri de hızlı yollayan) eski haliyle 9,1-13,0 Mbps, %0 ping kaybı.
   - Sonraya kalan: 40 MHz, gönderirken toplu gönderim.
 - Aşama 4 yığını Linux'un ağ yığınına karşı sanal ağ kartıyla denendi: DHCP, ping, DNS, HTTP; %0, %1 ve %5 paket kaybıyla.
-- **Aşama 5: yazıldı, gerçek macOS'ta sahte modemle geçti, adaptörle henüz denenmedi (31.12.2026).** `ar9271 connect` artık ağı macOS'a veriyor (Aşama 3'ün 10 dakikalık denemesinin yerine).
+- **Aşama 5: yazıldı, gerçek macOS'ta sahte modemle geçti, adaptörle bağlanıyor ama kopuyor (31.12.2026).** `ar9271 connect` artık ağı macOS'a veriyor (Aşama 3'ün 10 dakikalık denemesinin yerine).
   - `feth` çifti: birini macOS kullanıyor, diğeri BPF ile okunup yazılıyor. Adresi macOS'un kendi DHCP istemcisi alıyor (`ipconfig set`). Varsayılan yol için servise geçici `PrimaryRank First` veriliyor.
   - Yetki ayrımı: sürücü normal kullanıcıyla çalışıyor. Yalnızca `helper.rs` root; arabirimi kuruyor, çerçeve taşıyor, sürücü kapanınca ya da çökünce her şeyi geri alıyor.
   - `cli/tests/bridge.rs` bunu GitHub'ın macOS 15 makinesinde deniyor: adres, DNS, varsayılan yol, 60 MB indirme (yaklaşık 100 Mbps), ping, temizlik, Control+C, sürücünün öldürülmesi.
+  - **Açık sorun:** macOS adres alıyor, ama birkaç saniye sonra beacon'lar kesiliyor. `test` komutunda (küçük paketler) olmuyor. Neden aranıyor: `-v` günlüğü sessizlik anındaki sayaçları ve registerları yazıyor. 1 saniye sessizlikte telsiz, ağdan ayrılmadan yeniden başlatılıyor.
   - Bağlantı koparsa kendisi yeniden bağlanıyor.
   - Eksik: IPv6 açılmıyor. `ipconfig set` Apple'ın yalnızca deneme için önerdiği bir komut.
 - `-v` günlüğü artık ekrana değil, bulunulan klasördeki `ar9271.log` dosyasına yazıyor.

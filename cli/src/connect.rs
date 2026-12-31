@@ -9,7 +9,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use ar9271_core::chip::Chip;
-use ar9271_core::eeprom::Mac;
+use ar9271_core::eeprom::{Eeprom, Mac};
 use ar9271_core::radio;
 use ar9271_core::station::{self, Offer, Station, StationError};
 use ar9271_core::usb::{Adapter, Error};
@@ -30,6 +30,8 @@ mod limits {
     pub const RETRY_LAST: Duration = Duration::from_secs(60);
     /// A connection that lasted this long was a good one.
     pub const STABLE: Duration = Duration::from_secs(60);
+    /// About ten beacons. The radio is restarted then.
+    pub const SILENCE: Duration = Duration::from_secs(1);
     /// Frames taken from one side before the other gets its turn.
     pub const BATCH: usize = 32;
     pub const BUSY: Duration = Duration::from_millis(200);
@@ -77,7 +79,7 @@ pub fn join(
     master_key: [u8; 32],
     offer: Offer,
     calibrated: bool,
-) -> Result<Option<(Station<Adapter>, Mac)>, Error> {
+) -> Result<Option<(Station<Adapter>, Eeprom)>, Error> {
     println!("Bağlanılıyor...");
     let network = &network.heard;
     let (mut chip, eeprom) = start(network.channel)?;
@@ -101,7 +103,7 @@ pub fn join(
         "BAĞLANDI ({} ms), WPA2 anahtarları kuruldu.",
         started.elapsed().as_millis()
     );
-    Ok(Some((station, mac)))
+    Ok(Some((station, eeprom)))
 }
 
 /// Corrects the receiver with the help of whatever is on the air.
@@ -179,11 +181,12 @@ pub fn connect() -> Result<bool, Error> {
         unsafe { libc::signal(signal, handler as libc::sighandler_t) };
     }
 
+    let frequency = radio::frequency(network.heard.channel).unwrap();
     let mut announced = false;
     let mut pause = RETRY_FIRST;
     while !stopped() {
         match join(&network, key, Offer::FULL, false) {
-            Ok(Some((mut station, _))) => {
+            Ok(Some((mut station, eeprom))) => {
                 let result = if announced {
                     Ok(())
                 } else {
@@ -192,7 +195,8 @@ pub fn connect() -> Result<bool, Error> {
                     bridge.network_up().map_err(Lost::Bridge)
                 };
                 let started = Instant::now();
-                let result = result.and_then(|()| serve(&mut station, &mut bridge));
+                let result =
+                    result.and_then(|()| serve(&mut station, &mut bridge, &eeprom, frequency));
                 log::info!("{:?} {:?}", station.counters(), station.tx_counters());
                 finish(station.leave());
                 if started.elapsed() > STABLE {
@@ -241,9 +245,21 @@ enum Lost {
 
 /// Moves frames both ways until Ctrl+C or a failure.
 #[cfg(target_os = "macos")]
-fn serve(station: &mut Station<Adapter>, bridge: &mut Bridge) -> Result<(), Lost> {
+fn serve(
+    station: &mut Station<Adapter>,
+    bridge: &mut Bridge,
+    eeprom: &Eeprom,
+    frequency: u32,
+) -> Result<(), Lost> {
     let mut last_frame = Instant::now();
+    let mut last_restart = Instant::now();
     while !stopped() {
+        if station.silence() > SILENCE && last_restart.elapsed() > SILENCE {
+            station
+                .restart_radio(eeprom, frequency)
+                .map_err(Lost::Network)?;
+            last_restart = Instant::now();
+        }
         for _ in 0..BATCH {
             let Some(frame) = bridge.next().map_err(Lost::Bridge)? else {
                 break;

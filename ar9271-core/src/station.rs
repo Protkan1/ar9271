@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::ccmp::{self, CcmpError, RxKey, TxKey};
 use crate::chip::{Chip, Transport};
-use crate::eeprom::Mac;
+use crate::eeprom::{Eeprom, Mac};
 use crate::regs::AR_D_GBL_IFS_SLOT;
 use crate::reorder::Reorder;
 use crate::rx::{Beacon, Received, Stream};
@@ -180,6 +180,18 @@ pub struct RateCounters {
     pub damaged: u32,
 }
 
+/// What happened lately, to explain a silence.
+#[derive(Debug, Default)]
+struct Activity {
+    last_step: Option<Instant>,
+    /// Longest time without looking at the adapter.
+    longest_absence: Duration,
+    last_transfer: Option<Instant>,
+    last_packet: Option<Instant>,
+    last_sent: Option<Instant>,
+    largest_sent: usize,
+}
+
 pub struct Station<T> {
     chip: Chip<T>,
     own: Mac,
@@ -195,6 +207,8 @@ pub struct Station<T> {
     /// Block acknowledgement sessions, by TID.
     sessions: [Option<Reorder>; TIDS],
     last_beacon: Instant,
+    association: u16,
+    activity: Activity,
     inbox: VecDeque<Vec<u8>>,
     counters: Counters,
     /// Data frames from the access point to us, by hardware rate code.
@@ -265,6 +279,8 @@ impl<T: Transport> Station<T> {
             group_keys: [const { None }; 4],
             sessions: [const { None }; TIDS],
             last_beacon: Instant::now(),
+            association: 0,
+            activity: Activity::default(),
             inbox: VecDeque::new(),
             counters: Counters::default(),
             rates: BTreeMap::new(),
@@ -316,11 +332,9 @@ impl<T: Transport> Station<T> {
         };
         log::info!("associated, capabilities {capabilities:#06x}");
         self.chip.create_peer(bssid, &rates)?;
-        self.chip.set_bss(bssid, id)?;
-        if capabilities & CAPABILITY_SHORT_SLOT != 0 {
-            self.chip
-                .write(&[(AR_D_GBL_IFS_SLOT, SHORT_SLOT_US * CLOCK_MHZ)])?;
-        }
+        self.association = id;
+        self.network.capabilities = capabilities;
+        self.identify()?;
 
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         while self.tx_key.is_none() {
@@ -339,6 +353,55 @@ impl<T: Transport> Station<T> {
             }
         }
         log::info!("keys installed");
+        Ok(())
+    }
+
+    /// Tells the MAC about the association.
+    fn identify(&mut self) -> Result<(), Error> {
+        self.chip.set_bss(self.network.bssid, self.association)?;
+        if self.network.capabilities & CAPABILITY_SHORT_SLOT != 0 {
+            self.chip
+                .write(&[(AR_D_GBL_IFS_SLOT, SHORT_SLOT_US * CLOCK_MHZ)])?;
+        }
+        Ok(())
+    }
+
+    /// Time since the access point was last heard.
+    pub fn silence(&self) -> Duration {
+        self.last_beacon.elapsed()
+    }
+
+    /// Restarts a radio that went silent, without leaving the network.
+    pub fn restart_radio(&mut self, eeprom: &Eeprom, frequency: u32) -> Result<(), StationError> {
+        self.explain_silence()?;
+        self.chip.tune(eeprom, frequency)?;
+        self.chip.forget_pending();
+        self.identify()?;
+        log::info!("radio restarted");
+        Ok(())
+    }
+
+    fn explain_silence(&mut self) -> Result<(), Error> {
+        let ago = |t: Option<Instant>| t.map(|t| t.elapsed());
+        let a = std::mem::take(&mut self.activity);
+        log::warn!(
+            "no beacon for {:?}; last transfer {:?}, packet {:?}, own frame {:?} ago; \
+             longest absence {:?}, largest frame {}",
+            self.last_beacon.elapsed(),
+            ago(a.last_transfer),
+            ago(a.last_packet),
+            ago(a.last_sent),
+            a.longest_absence,
+            a.largest_sent
+        );
+        log::warn!("{:?} {:?}", self.counters, self.chip.tx_counters());
+        log::warn!("{:?}", self.chip.firmware_counters()?);
+        log::warn!(
+            "transmit statistics {:x?}",
+            self.chip.transmit_statistics()?
+        );
+        let registers = self.chip.dump_receiver()?;
+        log::warn!("{registers:x?}");
         Ok(())
     }
 
@@ -433,14 +496,20 @@ impl<T: Transport> Station<T> {
         wanted: Option<u8>,
     ) -> Result<Option<Vec<u8>>, StationError> {
         let now = Instant::now();
+        if let Some(last) = self.activity.last_step.replace(now) {
+            let absence = &mut self.activity.longest_absence;
+            *absence = (*absence).max(now - last);
+        }
         self.chip.poll_events(now)?;
         let mut found = None;
         if let Some(data) = self.chip.receive_data(deadline.min(now + EVENT_INTERVAL))? {
+            self.activity.last_transfer = Some(Instant::now());
             for packet in self.stream.push(&data) {
                 let Some(rx) = Received::parse(&packet) else {
                     log::warn!("unreadable packet of {} bytes", packet.len());
                     continue;
                 };
+                self.activity.last_packet = Some(Instant::now());
                 self.count(&rx);
                 if rx.damaged() {
                     self.counters.damaged += 1;
@@ -796,6 +865,8 @@ impl<T: Transport> Station<T> {
         } else {
             [header, body].concat()
         };
+        self.activity.last_sent = Some(Instant::now());
+        self.activity.largest_sent = self.activity.largest_sent.max(frame.len());
         Ok(self.chip.send_data(&frame, self.network.protection)?)
     }
 

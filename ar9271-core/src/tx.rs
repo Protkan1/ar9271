@@ -31,6 +31,7 @@ const WMI_VAP_CREATE: u16 = 0x013;
 const WMI_RC_RATE_UPDATE: u16 = 0x017;
 const WMI_TARGET_IC_UPDATE: u16 = 0x018;
 const WMI_INT_STATS: u16 = 0x01c;
+const WMI_TX_STATS: u16 = 0x01d;
 const WMI_RX_STATS: u16 = 0x01e;
 const EVENT_FATAL: u16 = 0x1003;
 const EVENT_TX_TIMEOUT: u16 = 0x1004;
@@ -212,8 +213,7 @@ impl<T: Transport> Chip<T> {
         while self.tx.pending.len() >= MAX_IN_FLIGHT {
             if !self.poll_events(deadline)? {
                 log::warn!("no transmit status for {:?}", self.tx.pending);
-                self.tx.counters.unknown += self.tx.pending.len() as u64;
-                self.tx.pending.clear();
+                self.forget_pending();
             }
         }
         self.tx.cookie = self.tx.cookie.wrapping_add(1);
@@ -256,6 +256,19 @@ impl<T: Transport> Chip<T> {
             rx_sent,
             rx_done,
         })
+    }
+
+    /// The firmware's own transmit statistics, as it sends them.
+    pub(crate) fn transmit_statistics(&mut self) -> Result<Vec<u32>, Error> {
+        let body = self.command(WMI_TX_STATS, &[], "transmit statistics")?;
+        let words = body.as_chunks::<4>().0.iter();
+        Ok(words.map(|w| u32::from_be_bytes(*w)).collect())
+    }
+
+    /// Gives up on frames whose status will not come any more.
+    pub(crate) fn forget_pending(&mut self) {
+        self.tx.counters.unknown += self.tx.pending.len() as u64;
+        self.tx.pending.clear();
     }
 
     pub fn tx_counters(&self) -> TxCounters {

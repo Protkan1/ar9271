@@ -50,12 +50,12 @@ pub fn test() -> Result<bool, Error> {
     for (name, offer) in VARIANTS {
         println!("\n--- {name}");
         log::info!("variant {name}");
-        let Some((station, mac)) = join(&network, key, offer, false)? else {
+        let Some((station, eeprom)) = join(&network, key, offer, false)? else {
             results.push((name, 0.0, false));
             continue;
         };
         let seed = station.seed();
-        let mut net = Net::new(station, mac.0, seed);
+        let mut net = Net::new(station, eeprom.mac().0, seed);
         let (speed, no_loss) = match run(&mut net, &mut lease) {
             Ok(result) => result,
             Err(e) => {

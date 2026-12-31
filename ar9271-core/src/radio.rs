@@ -769,7 +769,7 @@ impl<T: Transport> Chip<T> {
 
     /// Registers worth seeing when nothing is received.
     pub fn dump_receiver(&mut self) -> Result<Vec<(&'static str, u32)>, Error> {
-        const REGISTERS: [(&str, u32); 14] = [
+        const REGISTERS: [(&str, u32); 21] = [
             ("CR", AR_CR),
             ("RXCFG", AR_RXCFG),
             ("IMR", AR_IMR),
@@ -784,6 +784,13 @@ impl<T: Transport> Chip<T> {
             ("AGC", AR_PHY_AGC_CONTROL),
             ("CCA", AR_PHY_CCA0),
             ("RX_CLEAR", 0x80f4),
+            ("CYCLES", 0x80f8),
+            ("RX_FRAME", 0x80f0),
+            ("TX_FRAME", 0x80ec),
+            ("RXDP", 0x000c),
+            ("TXCFG", AR_TXCFG),
+            ("TXE", 0x0840),
+            ("OBS", 0x806c),
         ];
         let values = self.read_many(&REGISTERS.map(|r| r.1))?;
         Ok(REGISTERS.iter().map(|r| r.0).zip(values).collect())

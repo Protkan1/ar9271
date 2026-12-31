@@ -9,6 +9,7 @@ mod speed;
 
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::io::Write;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -57,9 +58,19 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        // A connection lasts, and every frame has an event.
+        let level = match args.first().map(String::as_str) {
+            Some("connect") => log::LevelFilter::Info,
+            _ => log::LevelFilter::Debug,
+        };
+        let started = Instant::now();
         env_logger::Builder::new()
             .filter_level(log::LevelFilter::Info)
-            .filter_module("ar9271_core", log::LevelFilter::Debug)
+            .filter_module("ar9271_core", level)
+            .format(move |out, r| {
+                let t = started.elapsed().as_secs_f64();
+                writeln!(out, "{t:9.3} {} {}", r.level(), r.args())
+            })
             .target(env_logger::Target::Pipe(Box::new(log)))
             .init();
     }
