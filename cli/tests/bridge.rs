@@ -454,6 +454,12 @@ fn the_service_comes_and_goes() {
     let status = run("status");
     assert!(status.contains("bağlantı kesildi") && !status.contains("another"));
     assert_eq!(ask(Kind::Join, b"another").0, Kind::Problem);
+
+    // Somebody uses the name of the saved network, without encryption.
+    let (kind, why) = ask(Kind::Network, b"\0test network");
+    println!("{why}");
+    assert!(kind == Kind::Problem && why.contains("sahte"));
+    assert!(run("status").contains("Kayıtlı ağlar: test network"));
     assert_eq!(ask(Kind::Frame, &[0; 14]).0, Kind::Problem);
     println!("{}", output("/bin/ls", &["-l", "/var/run/ar9271.sock"]));
 

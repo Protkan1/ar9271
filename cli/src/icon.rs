@@ -340,6 +340,10 @@ fn headline(state: &str) -> &str {
 }
 
 fn is_joined(state: &str, network: &Nearby) -> bool {
+    if network.open && !network.known {
+        // Perhaps only the name is the same.
+        return false;
+    }
     let rest = state.strip_prefix("BAĞLI: ").unwrap_or_default();
     rest.strip_prefix(readable(&network.ssid).as_str())
         .is_some_and(|rest| rest.starts_with(", adres "))

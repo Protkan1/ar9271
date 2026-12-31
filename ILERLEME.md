@@ -25,6 +25,9 @@
     - Simge, Terminal'de `/usr/local/bin` bağlantısını açıyordu; o klasörü Homebrew'lu Mac'lerde kullanıcı da değiştirebiliyor. Artık root'a ait programı açıyor.
     - Kurulum, `/Library/PrivilegedHelperTools` klasörünün gerçekten yalnızca root'a ait olduğunu denetliyor.
     - Cevap okumayan bir istemci hizmeti birkaç saniye bekletebiliyordu; günlük sınırsız büyüyebiliyordu.
+  - Şifresiz ağlar (0.4.0, sahte erişim noktasıyla denendi, donanımda henüz denenmedi):
+    - Bağlanmadan önce uyarı ve onay isteniyor. Diske kaydedilmiyor, yani yeniden başlatınca kendiliğinden bağlanılmıyor. Program çalıştığı sürece aynı adlı şifresiz ağa yeniden bağlanabilir.
+    - Kayıtlı şifreli bir ağın adını kullanan şifresiz ağa bağlanılmıyor, elle seçilse bile; gerçek ağın kaydı ve listedeki satırı da etkilenmiyor.
   - Bilinen kalan riskler: güncellemenin güvenliği GitHub hesabına bağlı (HTTPS ve SHA-256 var, ayrı bir imza yok). Kullanıcı hesabında çalışan kötü bir program `sudo` parolasını her programda olduğu gibi burada da kandırarak alabilir. Sürücü, bağlanacağı ağı seçebilmek için kayıtlı ağların anahtarlarının hepsini alıyor.
 - **Aşama 7: geçti (31.12.2026).** Mac yeniden başlayınca kendiliğinden bağlanıyor. `ar9271 install` ve `ar9271 uninstall`.
   - Komutlar: `scan`, `connect`, `disconnect`, `status`, `forget`. Hizmetle yalnızca yöneticilerin açabildiği bir soket üzerinden konuşuyorlar. Birden çok ağ kaydedilebiliyor. Bağlıyken tarama bağlantıyı koparmadan yapılıyor (donanımda henüz denenmedi).
@@ -49,7 +52,7 @@
 - Gönderme gücü: OpenBSD'nin C kodu ile aynı sahte çipte karşılaştırıldı, 14 kanalın hepsinde register değerleri aynı. OpenBSD'nin üst ölçüm noktası yerine alttakini okuyan hatası karşılaştırmada düzeltildi (Linux doğrusunu yapıyor).
 - Güç 16 dBm ile sınırlı: 4 dBi antenle 20 dBm EIRP. Kazanç tablosu Linux'un yeni sürümü.
 - CCMP: IEEE 802.11 test vektörü. WPA2 anahtarları: Python ile ayrıca hesaplandı. Bağlanma, kayıp çerçeve, tekrar saldırısı, yanlış cevaplar: sahte erişim noktasıyla test ediliyor.
-- Desteklenmeyenler: gizli ağ, WPA3, TKIP.
+- Desteklenmeyenler: gizli ağ, WPA3, WEP, TKIP.
 
 ## Aşama 2 nasıl doğrulandı
 - OpenBSD'nin C kodu ile bu kod aynı sahte çipte çalıştırıldı, register yazmaları karşılaştırıldı: açılış ve kanal değiştirmede 914 yazmadan 3'ü farklı.

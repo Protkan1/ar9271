@@ -176,9 +176,10 @@ pub fn look() -> Result<Vec<Nearby>, String> {
             list.push(n);
         }
     })?;
-    // Strongest first already; one line for a name is enough.
+    // Strongest first already; one line for a name is enough, except that one
+    // without encryption must not hide the real one.
     let mut names = std::collections::HashSet::new();
-    list.retain(|n| !n.ssid.is_empty() && names.insert(n.ssid.clone()));
+    list.retain(|n| !n.ssid.is_empty() && names.insert((n.ssid.clone(), n.open)));
     Ok(list)
 }
 

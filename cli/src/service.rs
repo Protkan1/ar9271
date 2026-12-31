@@ -475,7 +475,18 @@ struct State {
     looked: bool,
 }
 
+const IMITATION: &str = "bu adla kayıtlı, şifreli bir ağınız var. Aynı adla şifresiz yayın yapan \
+    bir ağ sahte olabilir, bu yüzden bağlanılmadı. Kendi ağınızın şifresini kaldırdıysanız önce \
+    kaydı silin: ar9271 forget";
+
 impl State {
+    /// A network without encryption that has the name of one with it. It must
+    /// not take its place in the list either.
+    fn is_imitation(&self, network: &Secret) -> bool {
+        let real = |n: &Secret| n.ssid == network.ssid && n.key.is_some();
+        network.key.is_none() && self.networks.iter().any(real)
+    }
+
     fn remember(&mut self, network: Secret) {
         self.networks.retain(|n| n.ssid != network.ssid);
         self.networks.insert(0, network);
@@ -669,6 +680,10 @@ impl Service {
             }
             Kind::Network => Secret::parse(&Zeroizing::new(data))
                 .ok_or("geçersiz ağ".into())
+                .and_then(|n| match self.lock().is_imitation(&n) {
+                    true => Err(IMITATION.into()),
+                    false => Ok(n),
+                })
                 .and_then(|n| self.join(n)),
             Kind::Forget => {
                 let mut state = self.lock();

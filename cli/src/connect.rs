@@ -33,7 +33,10 @@ pub fn pick() -> Result<Option<(Network, Option<Key<32>>)>, Error> {
     chip.cold_reset()?.reconnect()?;
 
     let mut names = HashSet::new();
-    list.retain(|n| !n.beacon.ssid.is_empty() && names.insert(n.beacon.ssid.clone()));
+    list.retain(|n| {
+        let name = (n.beacon.ssid.clone(), n.beacon.is_open());
+        !n.beacon.ssid.is_empty() && names.insert(name)
+    });
     let Some(network) = choose(list) else {
         return Ok(None);
     };
