@@ -137,6 +137,9 @@ pub struct Bridge {
 impl Bridge {
     /// Starts `program` as the helper. Returns `None` if the helper gave up,
     /// which it has explained by then.
+    ///
+    /// Only for the tests, which include this file.
+    #[allow(dead_code)]
     pub fn start(program: &Path, mac: [u8; 6]) -> io::Result<Option<Bridge>> {
         let mac = mac.map(|b| format!("{b:02x}")).join(":");
         let (mut helper, stream) = as_root(program, &["bridge", &mac])?;
