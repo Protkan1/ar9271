@@ -88,8 +88,6 @@ fn entries(new: Option<Version>, unknown: bool) -> Vec<Entry> {
         add("Yakındaki ağları göster", control::scan, false);
         add("Bağlantıyı kes", control::disconnect, false);
         add("Kayıtlı bir ağı sil", control::forget, false);
-    } else {
-        add("Yakındaki ağları göster", scan, false);
     }
     if let Some(version) = new {
         add(&format!("GÜNCELLE: {version} hazır"), update::run, true);

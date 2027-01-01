@@ -34,9 +34,9 @@ pub enum Kind {
     Ready,
     /// The network is up, macOS may ask for an address. From the driver.
     Up,
-    /// Key and name of a network to join; an empty one ends the list.
+    /// A network and what opens it.
     Network,
-    /// The adapter's address, once it and a network are there.
+    /// The adapter's address, and which of the wanted networks is there.
     Hello,
     /// Name of the network that was joined.
     Joined,
@@ -54,9 +54,12 @@ pub enum Kind {
     Forget,
     /// It worked; may have a text.
     Done,
+    /// To the driver: a network to look for, without what opens it; an empty
+    /// one ends the list.
+    Wanted,
 }
 
-const KINDS: [Kind; 14] = [
+const KINDS: [Kind; 15] = [
     Kind::Frame,
     Kind::Ready,
     Kind::Up,
@@ -71,6 +74,7 @@ const KINDS: [Kind; 14] = [
     Kind::Join,
     Kind::Forget,
     Kind::Done,
+    Kind::Wanted,
 ];
 
 pub type Record = (Kind, Vec<u8>);

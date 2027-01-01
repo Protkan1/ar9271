@@ -99,43 +99,38 @@ pub fn installed() -> bool {
     Path::new(PLIST).exists()
 }
 
-/// Asks for the network, tries it, and sets the service up. If it is there
-/// already, only the program is replaced.
+/// Sets the service up and has it join a network. If it is there already,
+/// only the program is replaced.
 pub fn install() -> Result<bool, Error> {
     if is_root() {
         println!("HATA: sudo olmadan çalıştırın. Gerektiğinde parolanızı kendisi sorar.");
         return Ok(false);
     }
     let update = installed();
-    let secret = if update {
+    if update {
         println!("Zaten kurulu, bu sürüme güncelleniyor. Kayıtlı ağlar kalıyor.");
-        Zeroizing::default()
-    } else {
-        let Some((network, secret)) = pick()? else {
-            return Ok(false);
-        };
-        if secret.lock == Lock::Open {
-            println!("HATA: ilk kurulum için parolası olan bir ağ seçin.");
-            return Ok(false);
-        }
-        println!("\nParola deneniyor.");
-        let Ok((station, _)) = join(&network, &secret, Offer::FULL, false)? else {
-            return Ok(false);
-        };
-        finish(station.leave());
-        secret.to_bytes()
-    };
+    }
 
     println!("\nŞimdi Wi-Fi'ın değil, bu Mac'in parolası sorulacak: kurulum için.");
-    let done = run_as_root("install-root", &secret);
-    if done {
-        println!(
-            "{}: Mac her açıldığında kendiliğinden bağlanacak, şimdi de bağlanıyor.",
-            if update { "GÜNCELLENDİ" } else { "KURULDU" }
-        );
-        println!("Ana menü için her klasörde şunu yazın: ar9271");
+    if !run_as_root("install-root", &[]) {
+        return Ok(false);
     }
-    Ok(done)
+    println!(
+        "{}: Mac her açıldığında kendiliğinden bağlanacak{}",
+        if update { "GÜNCELLENDİ" } else { "KURULDU" },
+        if update {
+            ", şimdi de bağlanıyor."
+        } else {
+            "."
+        }
+    );
+    println!("Ana menü için her klasörde şunu yazın: ar9271");
+    if update {
+        return Ok(true);
+    }
+    // The service does all that has to do with the radio, and confines it.
+    println!("\nŞimdi bağlanılacak ağı seçin.");
+    control::connect()
 }
 
 pub fn uninstall() -> Result<bool, Error> {
@@ -246,26 +241,38 @@ pub fn install_root() -> ExitCode {
             stop_service();
         } else {
             let secret = Zeroizing::new(secret);
-            let secret = Secret::parse(&secret).ok_or(io::ErrorKind::InvalidData)?;
-            save(&[secret])?;
+            // Nothing yet, as a rule.
+            let networks = match secret.is_empty() {
+                true => Vec::new(),
+                false => vec![Secret::parse(&secret).ok_or(io::ErrorKind::InvalidData)?],
+            };
+            save(&networks)?;
         }
         set_up()
     }))
 }
 
 pub fn uninstall_root() -> ExitCode {
-    report(require_root().map(|()| {
+    report(require_root().and_then(|()| {
         stop_service();
+        let mut left = Vec::new();
         // Each may be missing after an interrupted installation.
         for file in [
             PLIST, ICON_PLIST, PROGRAM, PREVIOUS, NETWORKS, PASSWORDS, OLD_KEY, LOG, SOCKET,
         ] {
-            let _ = fs::remove_file(file);
-            // Left behind if the power went during `write`.
-            let _ = fs::remove_file(format!("{file}.new"));
+            // The second is left behind if the power went during `write`.
+            for file in [file.to_string(), format!("{file}.new")] {
+                if let Err(e) = remove(&file) {
+                    left.push(format!("{file} ({e})"));
+                }
+            }
         }
         if fs::read_link(LINK).is_ok_and(|to| to == Path::new(PROGRAM)) {
             let _ = fs::remove_file(LINK);
+        }
+        match left.is_empty() {
+            true => Ok(()),
+            false => Err(io::Error::other(format!("silinemedi: {}", left.join(", ")))),
         }
     }))
 }
@@ -328,6 +335,14 @@ fn stop_service() {
     let deadline = Instant::now() + CUT_TIMEOUT;
     while system(LAUNCHCTL, &["print", TARGET]).is_ok() && Instant::now() < deadline {
         sleep(Duration::from_millis(200));
+    }
+}
+
+/// Deletes a file, if it is there.
+fn remove(path: &str) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -430,13 +445,12 @@ fn save(networks: &[Secret]) -> io::Result<()> {
         data.extend(&network.ssid);
     }
     if passwords.is_empty() {
-        let _ = fs::remove_file(PASSWORDS);
+        remove(PASSWORDS)?;
     } else {
         write(PASSWORDS, 0o600, &passwords)?;
     }
     write(NETWORKS, 0o600, &data)?;
-    let _ = fs::remove_file(OLD_KEY);
-    Ok(())
+    remove(OLD_KEY)
 }
 
 fn load() -> io::Result<Vec<Secret>> {
@@ -501,6 +515,9 @@ fn parse_networks(mut data: &[u8], passwords: &[u8]) -> Option<Vec<Secret>> {
     Some(networks)
 }
 
+/// Whether a network that was joined could also be saved.
+type Saved = Result<(), String>;
+
 /// What the service and its commands share.
 struct Service {
     state: Mutex<State>,
@@ -514,7 +531,7 @@ struct State {
     /// A network that was just asked for, tried alone.
     candidate: Option<Secret>,
     /// How that went: its name, or the problem.
-    verdict: Option<Result<(), String>>,
+    verdict: Option<Result<Saved, String>>,
     /// Until somebody asks to connect, or the Mac starts again.
     disconnected: bool,
     /// Something else needs the adapter for a moment.
@@ -543,13 +560,11 @@ impl State {
         known.any(|n| n.ssid == network.ssid && network.lock.is_weaker_than(&n.lock))
     }
 
-    fn remember(&mut self, network: Secret) {
+    fn remember(&mut self, network: Secret) -> io::Result<()> {
         self.networks.retain(|n| n.ssid != network.ssid);
         self.networks.insert(0, network);
         self.networks.truncate(MAX_NETWORKS);
-        if let Err(e) = save(&self.networks) {
-            println!("HATA: ağ kaydedilemedi: {e}");
-        }
+        save(&self.networks)
     }
 }
 
@@ -642,12 +657,12 @@ impl Service {
             }
         }
         for network in networks {
-            write_record(&mut stream, Kind::Network, &network.to_bytes())?;
+            write_record(&mut stream, Kind::Wanted, &network.wanted().to_bytes())?;
         }
-        write_record(&mut stream, Kind::Network, &[])?;
+        write_record(&mut stream, Kind::Wanted, &[])?;
         // Comes once the adapter and a network are there.
-        let mac = match read_record(&mut stream) {
-            Ok(Some((Kind::Hello, mac))) => mac,
+        let hello = match read_record(&mut stream) {
+            Ok(Some((Kind::Hello, hello))) => hello,
             Ok(Some((kind, data))) => {
                 self.heard(kind, &data);
                 return Ok(());
@@ -655,8 +670,13 @@ impl Service {
             // Cut off, or it gave up.
             Ok(None) | Err(_) => return Ok(()),
         };
+        // If somebody took the driver over, they get no more than this one.
+        let (&which, mac) = hello.split_last().ok_or(io::ErrorKind::InvalidData)?;
+        let network = networks.get(usize::from(which));
+        let network = network.ok_or(io::ErrorKind::InvalidData)?;
         let mac: Vec<_> = mac.iter().map(|b| format!("{b:02x}")).collect();
         let mac = parse_mac(&mac.join(":")).ok_or(io::ErrorKind::InvalidData)?;
+        write_record(&mut stream, Kind::Network, &network.to_bytes())?;
         let writer = Arc::new(Mutex::new(stream.try_clone()?));
         self.change(|s| s.to_driver = Some(writer.clone()));
         relay(stream.try_clone()?, &writer, &mac, |kind, data| {
@@ -669,8 +689,11 @@ impl Service {
         self.change(|s| match kind {
             Kind::Joined => {
                 if let Some(candidate) = s.candidate.take_if(|c| c.ssid == data) {
-                    s.remember(candidate);
-                    s.verdict = Some(Ok(()));
+                    let saved = s.remember(candidate).map_err(|e| e.to_string());
+                    if let Err(e) = &saved {
+                        println!("HATA: ağ kaydedilemedi: {e}");
+                    }
+                    s.verdict = Some(Ok(saved));
                 }
                 s.joined = Some(data.to_vec());
             }
@@ -741,8 +764,13 @@ impl Service {
                 .and_then(|n| self.join(n)),
             Kind::Forget => {
                 let mut state = self.lock();
+                let before = state.networks.clone();
                 state.networks.retain(|n| n.ssid != data);
-                let saved = save(&state.networks).map_err(|e| e.to_string());
+                let saved = save(&state.networks);
+                if saved.is_err() {
+                    state.networks = before;
+                }
+                let saved = saved.map_err(|e| format!("ağ silinemedi: {e}"));
                 let current = state.joined.as_ref() == Some(&data);
                 drop(state);
                 if current {
@@ -793,7 +821,13 @@ impl Service {
         let answered = self.wait(CUT_TIMEOUT + JOIN_TIMEOUT, |s| s.verdict.is_some());
         let mut state = self.lock();
         match state.verdict.take().filter(|_| answered) {
-            Some(Ok(())) => {
+            Some(Ok(Err(e))) => {
+                state.disconnected = false;
+                Ok(format!(
+                    "BAĞLANDI: {name}. Ama ağ KAYDEDİLEMEDİ, Mac yeniden başlayınca unutulur: {e}"
+                ))
+            }
+            Some(Ok(Ok(()))) => {
                 state.disconnected = false;
                 let open = state.networks.first().is_some_and(|n| n.lock == Lock::Open);
                 Ok(match open {

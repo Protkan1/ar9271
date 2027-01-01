@@ -94,7 +94,48 @@ pub struct Secret {
     pub ssid: Vec<u8>,
 }
 
+/// What the driver has to know about a network to find it. It gets the key
+/// of one network only, once that is there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wanted {
+    strength: u8,
+    ssid: Vec<u8>,
+}
+
+impl Wanted {
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        let (&strength, ssid) = data.split_first()?;
+        (strength <= 2 && (1..=MAX_SSID).contains(&ssid.len())).then(|| Wanted {
+            strength,
+            ssid: ssid.to_vec(),
+        })
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        [&[self.strength], &self.ssid[..]].concat()
+    }
+
+    /// A heard network with this name that also has the same kind of
+    /// security. Anyone can use the name.
+    pub fn matches(&self, beacon: &Beacon) -> bool {
+        let kinds = Kinds::from(beacon);
+        beacon.ssid == self.ssid
+            && match self.strength {
+                0 => kinds.open,
+                1 => kinds.wpa2,
+                _ => kinds.wpa3,
+            }
+    }
+}
+
 impl Secret {
+    pub fn wanted(&self) -> Wanted {
+        Wanted {
+            strength: self.lock.strength(),
+            ssid: self.ssid.clone(),
+        }
+    }
+
     pub fn parse(data: &[u8]) -> Option<Self> {
         let (lock, ssid) = match data.split_first()? {
             (&OPEN, ssid) => (Lock::Open, ssid),
@@ -127,12 +168,6 @@ impl Secret {
                 [&head, &password[..], &self.ssid].concat().into()
             }
         }
-    }
-
-    /// A heard network with this name that also has the same kind of
-    /// security. Anyone can use the name.
-    pub fn matches(&self, beacon: &Beacon) -> bool {
-        beacon.ssid == self.ssid && self.lock.fits(beacon.into())
     }
 
     pub fn access(&self) -> Access {
@@ -180,6 +215,15 @@ mod tests {
         assert!(Secret::parse(&[2; 40]).is_none());
 
         let lock = |wpa3| Lock::new(wpa3, "password", b"IEEE");
+        for lock in [Lock::Open, lock(false), lock(true)] {
+            let ssid = b"name".to_vec();
+            let wanted = Secret { lock, ssid }.wanted();
+            assert_eq!(wanted.to_bytes().len(), 5);
+            assert_eq!(Wanted::parse(&wanted.to_bytes()), Some(wanted));
+        }
+        for bad in [&[][..], &[1], &[3, 1], &[0; 34]] {
+            assert_eq!(Wanted::parse(bad), None);
+        }
         assert!(lock(false).is_weaker_than(&lock(true)));
         assert!(Lock::Open.is_weaker_than(&lock(false)));
         assert!(!lock(true).is_weaker_than(&lock(true)));
