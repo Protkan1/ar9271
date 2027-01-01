@@ -534,6 +534,10 @@ fn the_service_comes_and_goes() {
     assert!(kind == Kind::Problem && why.contains("sahte"));
     let weaker = [&[1][..], &[0xa5; 32], b"test network"].concat();
     assert!(ask(Kind::Network, &weaker).1.contains("sahte"));
+    // Nothing is joined, so there is no password to show.
+    let (mut child, mut stream) = bridge::as_root(program, &["password-root"]).unwrap();
+    assert!(bridge::read_record(&mut stream).unwrap().is_none());
+    assert!(!child.wait().unwrap().success());
     // The password is there, but not for everybody.
     let passwords = "/Library/Application Support/ar9271.passwords";
     println!(
