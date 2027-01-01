@@ -12,6 +12,7 @@ mod helper;
 mod icon;
 #[cfg(target_os = "macos")]
 mod menu;
+#[cfg(not(target_os = "macos"))]
 mod net;
 #[cfg(target_os = "macos")]
 mod online;
@@ -19,6 +20,7 @@ mod online;
 mod secret;
 #[cfg(target_os = "macos")]
 mod service;
+#[cfg(not(target_os = "macos"))]
 mod speed;
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -51,7 +53,7 @@ const USAGE: &str = "Kullanım:
   ar9271 version      bu programın sürümü
   ar9271 log          son olaylar, sorun ararken
   ar9271 uninstall    kaldırır
-Sorun ararken: ar9271 <probe|info|scan|test|connect> [-v]";
+Kurulu değilken, sorun ararken: ar9271 <probe|info|scan> [-v]";
 #[cfg(not(target_os = "macos"))]
 const USAGE: &str = "Kullanım: ar9271 <probe|info|scan|test> [-v]";
 
@@ -96,7 +98,7 @@ fn main() -> ExitCode {
             ["scan"] => (scan, false),
             ["scan", "-v"] => (scan, true),
             #[cfg(target_os = "macos")]
-            ["connect"] if service::installed() => (control::connect, false),
+            ["connect"] => (control::connect, false),
             #[cfg(target_os = "macos")]
             ["disconnect"] => (control::disconnect, false),
             #[cfg(target_os = "macos")]
@@ -104,14 +106,12 @@ fn main() -> ExitCode {
             #[cfg(target_os = "macos")]
             ["forget"] => (control::forget, false),
             #[cfg(target_os = "macos")]
-            ["connect"] => (online::connect, false),
-            #[cfg(target_os = "macos")]
-            ["connect", "-v"] => (online::connect, true),
-            #[cfg(target_os = "macos")]
             ["install"] => (service::install, false),
             #[cfg(target_os = "macos")]
             ["uninstall"] => (service::uninstall, false),
+            #[cfg(not(target_os = "macos"))]
             ["test"] => (speed::test, false),
+            #[cfg(not(target_os = "macos"))]
             ["test", "-v"] => (speed::test, true),
             _ => {
                 eprintln!("{USAGE}");
@@ -126,21 +126,27 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        // A connection lasts, and every frame has an event.
-        let level = match args.first().map(String::as_str) {
-            Some("connect") => log::LevelFilter::Info,
-            _ => log::LevelFilter::Debug,
-        };
         let started = Instant::now();
         env_logger::Builder::new()
             .filter_level(log::LevelFilter::Info)
-            .filter_module("ar9271_core", level)
+            .filter_module("ar9271_core", log::LevelFilter::Debug)
             .format(move |out, r| {
                 let t = started.elapsed().as_secs_f64();
                 writeln!(out, "{t:9.3} {} {}", r.level(), r.args())
             })
             .target(env_logger::Target::Pipe(Box::new(log)))
             .init();
+    }
+    // These use the adapter in this very process.
+    #[cfg(target_os = "macos")]
+    if matches!(
+        args.first().map(String::as_str),
+        Some("probe" | "info" | "scan")
+    ) && !(args[0] == "scan" && args.len() == 1 && service::installed())
+        && let Err(e) = confine::confine()
+    {
+        println!("HATA: {e}");
+        return ExitCode::FAILURE;
     }
     match command() {
         Ok(true) => ExitCode::SUCCESS,

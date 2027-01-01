@@ -7,18 +7,18 @@ use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
 
 use ar9271_core::eeprom::Eeprom;
-use ar9271_core::station::{self, Offer, Station, StationError};
+use ar9271_core::station::{Offer, Station, StationError};
 use ar9271_core::usb::{Adapter, Error};
 use ar9271_core::wpa;
 use zeroize::Zeroizing;
 
 use crate::bridge::{Bridge, Kind, read_record, write_record};
 use crate::confine::confine;
-use crate::connect::{Network, explain, finish, join, nearby, pick};
+use crate::connect::{Network, explain, finish, join, nearby};
 use crate::control::Nearby;
-use crate::helper::{from_stdin, is_root};
-use crate::secret::Secret;
-use crate::{SHORT_DWELL, listen, service};
+use crate::helper::from_stdin;
+use crate::secret::{Secret, Wanted};
+use crate::{SHORT_DWELL, listen};
 
 const RETRY_FIRST: Duration = Duration::from_secs(2);
 const RETRY_LAST: Duration = Duration::from_secs(60);
@@ -65,66 +65,37 @@ fn pause(time: Duration) {
     }
 }
 
-/// Runs until Ctrl+C.
-pub fn connect() -> Result<bool, Error> {
-    if is_root() {
-        println!("HATA: sudo olmadan çalıştırın. Gerektiğinde parolanızı kendisi sorar.");
-        return Ok(false);
-    }
-    if service::installed() {
-        println!("HATA: önce bağlantıyı kesin: ar9271 disconnect");
-        return Ok(false);
-    }
-    let Some((network, secret)) = pick()? else {
-        return Ok(false);
-    };
-    println!("\nŞimdi Wi-Fi'ın değil, bu Mac'in parolası sorulacak: ağ arabirimi eklemek için.");
-    let mac = network.own.0;
-    let bridge = std::env::current_exe().and_then(|program| Bridge::start(&program, mac));
-    let mut bridge = match bridge {
-        Ok(Some(bridge)) => bridge,
-        Ok(None) => {
-            println!("HATA: ağ arabirimi açılamadı");
-            return Ok(false);
-        }
-        Err(e) => {
-            println!("HATA: ağ arabirimi açılamadı: {e}");
-            return Ok(false);
-        }
-    };
-    stop_on_signals();
-    println!("Durdurmak için Control + C.");
-    keep_online(&mut bridge, network, &secret);
-    println!("\nKapatılıyor, Mac kendi kartına dönüyor.");
-    Ok(stopped())
-}
-
-/// The driver of the background service, without privileges. Gets the known
-/// networks over its input, waits for the adapter and one of them, and ends
+/// The driver of the background service, without privileges. Gets the names
+/// of the known networks over its input, waits for the adapter and one of them, and ends
 /// when either is gone for good. With `once` it does not wait.
 pub fn drive(once: bool) -> ExitCode {
     stop_on_signals();
     let result = from_stdin().and_then(|mut stream| {
         confine()?;
-        let mut known = Vec::new();
+        let mut wanted = Vec::new();
         loop {
             match read_record(&mut stream)? {
-                Some((Kind::Network, data)) if data.is_empty() => break,
-                Some((Kind::Network, data)) => {
-                    let data = Zeroizing::new(data);
-                    known.push(Secret::parse(&data).ok_or(io::ErrorKind::InvalidData)?);
+                Some((Kind::Wanted, data)) if data.is_empty() => break,
+                Some((Kind::Wanted, data)) => {
+                    wanted.push(Wanted::parse(&data).ok_or(io::ErrorKind::InvalidData)?);
                 }
                 _ => return Err(io::ErrorKind::InvalidData.into()),
             }
         }
-        let (network, secret) = match search(&known, once) {
+        let (network, which) = match search(&wanted, once) {
             Ok(Some(found)) => found,
             Ok(None) => return Ok(()),
             Err(problem) => return write_record(&mut stream, Kind::Problem, problem.as_bytes()),
         };
-        write_record(&mut stream, Kind::Hello, &network.own.0)?;
+        let hello = [&network.own.0[..], &[which as u8]].concat();
+        write_record(&mut stream, Kind::Hello, &hello)?;
+        let secret = match read_record(&mut stream)? {
+            Some((Kind::Network, data)) => Secret::parse(&Zeroizing::new(data)),
+            _ => None,
+        };
+        let secret = secret.ok_or(io::ErrorKind::InvalidData)?;
         if let Some(mut bridge) = Bridge::over(stream)? {
-            keep_online(&mut bridge, network, secret);
+            keep_online(&mut bridge, network, &secret);
         }
         Ok(())
     });
@@ -163,23 +134,21 @@ fn problem(e: &Error) -> String {
     }
 }
 
-/// The first of the known networks that is there.
-fn choose(known: &[Secret]) -> Result<Option<(Network, &Secret)>, Error> {
+/// The first of the wanted networks that is there, and its place in the list.
+fn choose(wanted: &[Wanted]) -> Result<Option<(Network, usize)>, Error> {
     let (list, own) = nearby()?;
-    Ok(known.iter().find_map(|secret| {
-        let usable =
-            |n: &&crate::Heard| secret.matches(&n.beacon) && station::check(&n.beacon).is_ok();
-        let heard = list.iter().find(usable)?.clone();
-        Some((Network { heard, own }, secret))
+    Ok(wanted.iter().enumerate().find_map(|(i, wanted)| {
+        let heard = list.iter().find(|n| wanted.matches(&n.beacon))?.clone();
+        Some((Network { heard, own }, i))
     }))
 }
 
-/// Waits for a known network, or tells what is missing if `once`.
-fn search(known: &[Secret], once: bool) -> Result<Option<(Network, &Secret)>, String> {
+/// Waits for a wanted network, or tells what is missing if `once`.
+fn search(wanted: &[Wanted], once: bool) -> Result<Option<(Network, usize)>, String> {
     let mut told = String::new();
     let mut tries = 0;
     while !stopped() {
-        let problem = match choose(known) {
+        let problem = match choose(wanted) {
             Ok(Some(found)) => return Ok(Some(found)),
             Ok(None) => "ağ duyulmuyor".into(),
             Err(e) => problem(&e),
@@ -314,7 +283,7 @@ fn keep_online(bridge: &mut Bridge, mut network: Network, secret: &Secret) {
         // Access points move to other channels.
         if failures > 0
             && !stopped()
-            && let Ok(Some((found, _))) = choose(std::slice::from_ref(secret))
+            && let Ok(Some((found, _))) = choose(&[secret.wanted()])
         {
             network = found;
         }

@@ -1,5 +1,6 @@
 //! Choosing and joining a network.
 
+#[cfg(not(target_os = "macos"))]
 use std::collections::HashSet;
 use std::io::{Write, stdin, stdout};
 use std::time::{Duration, Instant};
@@ -7,12 +8,16 @@ use std::time::{Duration, Instant};
 use ar9271_core::chip::Chip;
 use ar9271_core::eeprom::{Eeprom, Mac};
 use ar9271_core::radio::Channel;
-use ar9271_core::station::{self, Offer, Station, StationError};
+#[cfg(not(target_os = "macos"))]
+use ar9271_core::station;
+use ar9271_core::station::{Offer, Station, StationError};
 use ar9271_core::usb::{Adapter, Error};
 use ar9271_core::wpa;
 use zeroize::Zeroizing;
 
-use crate::secret::{Kinds, Lock, PASSWORD_LEN, Secret, ask_lock};
+#[cfg(not(target_os = "macos"))]
+use crate::secret::{Kinds, ask_lock};
+use crate::secret::{Lock, PASSWORD_LEN, Secret};
 use crate::{DWELL, Heard, listen, start};
 
 const CALIBRATION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -24,7 +29,9 @@ pub struct Network {
     pub own: Mac,
 }
 
-/// Lets the user pick a network and asks for its password, if it has one.
+/// Lets the user pick a network and asks for its password, if it has one. On
+/// a Mac the service looks for networks, and `control` asks.
+#[cfg(not(target_os = "macos"))]
 pub fn pick() -> Result<Option<(Network, Secret)>, Error> {
     println!("Ağlar aranıyor...");
     let (mut chip, eeprom) = start(1)?;
@@ -132,6 +139,7 @@ pub fn finish(chip: Chip<Adapter>) {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn choose(list: Vec<Heard>) -> Option<Heard> {
     let (usable, other): (Vec<_>, Vec<_>) = list
         .into_iter()

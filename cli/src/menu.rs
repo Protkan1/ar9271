@@ -8,7 +8,7 @@ use std::time::Duration;
 use ar9271_core::usb::Error;
 
 use crate::update::{self, Version};
-use crate::{control, scan, service};
+use crate::{control, service};
 
 const ART: [&str; 7] = [
     r"    .-~~~~~~~-.    ",
@@ -88,8 +88,6 @@ fn entries(new: Option<Version>, unknown: bool) -> Vec<Entry> {
         add("Yakındaki ağları göster", control::scan, false);
         add("Bağlantıyı kes", control::disconnect, false);
         add("Kayıtlı bir ağı sil", control::forget, false);
-    } else {
-        add("Yakındaki ağları göster", scan, false);
     }
     if let Some(version) = new {
         add(&format!("GÜNCELLE: {version} hazır"), update::run, true);

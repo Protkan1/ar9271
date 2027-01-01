@@ -49,6 +49,13 @@
   - Saldırı benzetimi (0.6.2). Havadan deneme için ikinci bir Wi-Fi cihazı yok, bu yüzden saldırılar sahte erişim noktasıyla doğrudan sürücünün koduna yapılıyor (`station.rs` testleri): KRACK (el sıkışma ve veri tekrarı), FragAttacks (parça, birleşik çerçeve, şifresiz çerçeve), sahte ilk mesaj, sahte "bağlantıyı kes", sahte sıra numaraları, bozulmuş 240.000 çerçeve ve bozulmuş el sıkışmalar.
     - Bulunan: WPA2'de tek bir sahte çerçeve sıra numarasını ileri sarabiliyordu, ardından gelen gerçek çerçeveler eski sayılıp atılıyordu. Veri sızdırmıyordu ama bağlantıyı bir süre donduruyordu. Artık önce çerçevenin gerçekliği denetleniyor, sıraya sonra giriyor. Şifresiz ağda bu mümkün değil.
     - Kalan: WPA2'de sahte "bağlantıyı kes" işe yarar (standardın eksiği), sürücü yeniden bağlanır. Gerçek havada deneme yapılmadı.
+  - Port taraması (01.01.2027, aynı ağdaki başka bir bilgisayardan): 65.535 TCP kapısının hepsi süzülüyor, sürücünün açtığı bir kapı yok.
+  - Bağımsız inceleme (0.6.2 üzerinde, başka bir şirketin modeli, yalnızca kod okuyarak). Kanıtlanmış bir sızma yolu bulmadı, beş iyileştirme önerdi. 0.7.0'da yapılanlar:
+    - Sürücü artık bütün kayıtlı ağların anahtarını almıyor. Önce yalnızca ad ve şifreleme türünü görüyor, bulduğu tek ağın anahtarını servis ondan sonra veriyor.
+    - Havadan geleni işleyen hiçbir kod artık macOS'ta sandbox dışında çalışmıyor. İlk kurulum da ağ seçimini servise bırakıyor; kurulumsuz `connect` ve macOS'taki `test` kaldırıldı.
+    - Ağ kaydedilemezse ya da silinemezse artık açıkça söyleniyor, kaldırma da geride kalan dosyaları bildiriyor.
+    - Yapılmayan: parolaları sistem anahtar zincirine taşımak. Onun anahtarı da aynı diskte, root'un okuyabildiği bir dosyada duruyor; şu anki dosyadan daha fazla korumaz.
+    - Açık: güncellemelerin GitHub'dan bağımsız bir anahtarla imzalanması.
   - Bilinen kalan riskler: güncellemenin güvenliği GitHub hesabına bağlı (HTTPS ve SHA-256 var, ayrı bir imza yok). Kullanıcı hesabında çalışan kötü bir program `sudo` parolasını her programda olduğu gibi burada da kandırarak alabilir. Sürücü, bağlanacağı ağı seçebilmek için kayıtlı ağların anahtarlarının hepsini alıyor.
 - **Aşama 7: geçti (31.12.2026).** Mac yeniden başlayınca kendiliğinden bağlanıyor. `ar9271 install` ve `ar9271 uninstall`.
   - Komutlar: `scan`, `connect`, `disconnect`, `status`, `forget`. Hizmetle yalnızca yöneticilerin açabildiği bir soket üzerinden konuşuyorlar. Birden çok ağ kaydedilebiliyor. Bağlıyken tarama bağlantıyı koparmadan yapılıyor (donanımda henüz denenmedi).
