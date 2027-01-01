@@ -8,7 +8,7 @@ use std::time::Duration;
 use ar9271_core::usb::Error;
 
 use crate::update::{self, Version};
-use crate::{control, scan, service};
+use crate::{control, service};
 
 const ART: [&str; 7] = [
     r"    .-~~~~~~~-.    ",

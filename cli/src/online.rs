@@ -7,18 +7,18 @@ use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
 
 use ar9271_core::eeprom::Eeprom;
-use ar9271_core::station::{self, Offer, Station, StationError};
+use ar9271_core::station::{Offer, Station, StationError};
 use ar9271_core::usb::{Adapter, Error};
 use ar9271_core::wpa;
 use zeroize::Zeroizing;
 
 use crate::bridge::{Bridge, Kind, read_record, write_record};
 use crate::confine::confine;
-use crate::connect::{Network, explain, finish, join, nearby, pick};
+use crate::connect::{Network, explain, finish, join, nearby};
 use crate::control::Nearby;
-use crate::helper::{from_stdin, is_root};
+use crate::helper::from_stdin;
 use crate::secret::{Secret, Wanted};
-use crate::{SHORT_DWELL, listen, service};
+use crate::{SHORT_DWELL, listen};
 
 const RETRY_FIRST: Duration = Duration::from_secs(2);
 const RETRY_LAST: Duration = Duration::from_secs(60);

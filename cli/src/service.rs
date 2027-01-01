@@ -23,13 +23,11 @@ use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 use ar9271_core::rx::readable;
-use ar9271_core::station::Offer;
 use ar9271_core::usb::Error;
 use zeroize::Zeroizing;
 
 use crate::bridge::{Kind, as_root, read_record, write_record};
-use crate::connect::{finish, join, pick};
-use crate::control::Nearby;
+use crate::control::{self, Nearby};
 use crate::helper::{Pair, address, from_stdin, is_root, parse_mac, relay, system};
 use crate::secret::{Lock, PASSWORD_LEN, Secret};
 
