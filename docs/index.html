@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ar9271, a Wi-Fi driver for macOS</title>
+<meta name="description" content="A user-space Wi-Fi driver for macOS, written in Rust, for Atheros AR9271 USB adapters.">
+<script>
+// Before anything is drawn: the choice made earlier, else the language of
+// the browser, which follows the system. Nothing is sent anywhere.
+(function () {
+  var lang = new URLSearchParams(location.search).get('lang');
+  if (lang !== 'tr' && lang !== 'en') {
+    try { lang = localStorage.getItem('lang'); } catch (e) {}
+  }
+  if (lang !== 'tr' && lang !== 'en') {
+    var first = (navigator.languages && navigator.languages[0]) || navigator.language || '';
+    lang = /^tr\b/i.test(first) ? 'tr' : 'en';
+  }
+  document.documentElement.lang = lang;
+})();
+</script>
+<style>
+@font-face{font-family:'Sofia Sans';src:url(fonts/sofia-sans-latin-wght-normal.woff2) format('woff2');font-weight:1 1000;font-display:swap;unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02C6,U+02DA,U+02DC,U+2000-206F,U+20AC,U+2122}
+@font-face{font-family:'Sofia Sans';src:url(fonts/sofia-sans-latin-ext-wght-normal.woff2) format('woff2');font-weight:1 1000;font-display:swap;unicode-range:U+0100-0130,U+0132-0151,U+0154-02C5,U+1E00-1EFF}
+@font-face{font-family:'Sofia Sans Condensed';src:url(fonts/sofia-sans-condensed-latin-wght-normal.woff2) format('woff2');font-weight:1 1000;font-display:swap;unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02C6,U+02DA,U+02DC,U+2000-206F,U+20AC,U+2122}
+@font-face{font-family:'Sofia Sans Condensed';src:url(fonts/sofia-sans-condensed-latin-ext-wght-normal.woff2) format('woff2');font-weight:1 1000;font-display:swap;unicode-range:U+0100-0130,U+0132-0151,U+0154-02C5,U+1E00-1EFF}
+:root{--page:#eaf0f4;--ink:#12263a;--soft:#4b6075;--line:#c3d0da;--band:#1b3fb4;--on:#fff;--amber:#ffb41f;--mark:#1b3fb4;--code:#dbe5ec}
+@media (prefers-color-scheme:dark){:root{--page:#0e1b2c;--ink:#e6eef5;--soft:#a3b6c8;--line:#2b405a;--mark:#8fb0ff;--code:#16283e}}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+html[lang=en] body [lang=tr],html[lang=tr] body [lang=en]{display:none}
+body{margin:0;background:var(--page);color:var(--ink);font:400 1.125rem/1.55 'Sofia Sans',system-ui,sans-serif}
+.in{max-width:1120px;margin:0 auto;padding:0 clamp(20px,4vw,40px)}
+h1,h2,h3{font-family:'Sofia Sans Condensed','Sofia Sans',system-ui,sans-serif;text-wrap:balance;margin:0}
+h1{font-weight:800;font-size:clamp(2.7rem,7.2vw,5.6rem);line-height:.96;letter-spacing:-.015em;max-width:13em}
+h2{font-weight:750;font-size:clamp(1.9rem,3.6vw,2.7rem);line-height:1.05}
+h3{font-weight:700;font-size:1.4rem;line-height:1.15}
+p{margin:0;max-width:64ch}
+a{color:var(--mark)}
+:focus-visible{outline:3px solid var(--amber);outline-offset:3px;border-radius:2px}
+header{background:var(--band);color:var(--on);overflow:hidden}
+header a{color:inherit}
+nav.in{display:flex;justify-content:space-between;align-items:center;gap:16px;padding-top:20px;padding-bottom:20px}
+.lang{display:flex;border:2px solid #fff;border-radius:4px;overflow:hidden}
+.lang button{font:600 1rem/1 'Sofia Sans',sans-serif;color:#fff;background:none;border:0;padding:0 14px;min-height:40px;cursor:pointer}
+.lang button[aria-pressed=true]{background:#fff;color:var(--band)}
+.in.hero{padding-top:clamp(28px,6vw,72px)}
+.hero p{font-size:1.3rem;line-height:1.45;margin-top:24px;max-width:52ch}
+.spectrum{margin-top:clamp(24px,4vw,48px)}
+.spectrum svg{display:block;width:100%;min-width:640px;margin:0 auto;max-width:1600px}
+.others path{fill:#fff;fill-opacity:.06;stroke:#fff;stroke-opacity:.38;stroke-width:1.5}
+.ours{fill:var(--amber);fill-opacity:.92;opacity:0;transition:opacity .35s}
+header[data-width=narrow] .narrow,header[data-width=wide] .wide{opacity:1}
+.spectrum line{stroke:#fff;stroke-width:2}
+.ticks{fill:#fff;font:600 17px 'Sofia Sans',sans-serif;text-anchor:middle}
+.caption{font-size:1rem;padding-top:6px;padding-bottom:28px;color:#dfe7ff}
+.speeds{display:grid;gap:4px;padding-bottom:44px}
+.speeds button{all:unset;box-sizing:border-box;cursor:pointer;display:grid;grid-template-columns:minmax(0,20rem) 1fr 9.5rem;gap:20px;align-items:center;min-height:52px;padding:6px 0;color:#dfe7ff}
+.speeds button:focus-visible{outline:3px solid var(--amber);outline-offset:2px}
+.nb{white-space:nowrap}
+.what{line-height:1.25}
+.bar{height:14px;position:relative}
+.bar::before{content:'';position:absolute;inset:0 auto 0 0;width:max(4px,calc(var(--v)*100%));background:#fff;opacity:.45;transition:opacity .2s,background .2s}
+.num{font:750 1.55rem/1 'Sofia Sans Condensed',sans-serif;font-variant-numeric:tabular-nums;white-space:nowrap}
+.speeds button[aria-pressed=true]{color:#fff}
+.speeds button[aria-pressed=true] .bar::before{background:var(--amber);opacity:1}
+main section{padding:clamp(48px,7vw,88px) 0 0}
+.split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.35fr);gap:clamp(28px,5vw,64px);align-items:start}
+.split h2+ul,.split h2~p{margin-top:20px}
+img{display:block;width:100%;height:auto;border-radius:6px}
+figure{margin:0}figcaption{font-size:1rem;color:var(--soft);margin-top:10px}
+ul{margin:0;padding-left:1.1em}ul li{margin:0 0 .6em;padding-left:.2em;max-width:64ch}ul li::marker{color:var(--mark)}
+ol{list-style:none;margin:28px 0 0;padding:0}
+ol li{position:relative;padding:0 0 0 30px}
+ol li::before{content:'';position:absolute;left:0;top:5px;width:14px;height:14px;border:3px solid var(--mark);border-radius:50%;background:var(--page);z-index:1}
+ol li.us::before{background:var(--mark)}
+ol li:not(:last-child)::after{content:'';position:absolute;left:8.5px;top:10px;bottom:-10px;width:3px;background:var(--line)}
+ol li p{color:var(--soft);margin-top:4px}
+ol .via{font-weight:650;color:var(--mark);padding:14px 0 18px;margin:0}
+ol li.us h3{color:var(--mark)}
+.stories{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:32px clamp(28px,5vw,64px);margin-top:28px}
+.stories article:first-child{grid-row:span 2}
+.stories article:first-child h3{font-size:1.9rem}
+.stories p{margin-top:10px}
+.cmd{position:relative;margin-top:24px;background:var(--code);border-radius:6px}
+pre{margin:0;padding:20px;padding-top:64px;overflow-x:auto;font:400 .95rem/1.7 ui-monospace,Menlo,Consolas,monospace}
+code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em}
+#copy{position:absolute;right:12px;top:12px;font:650 1rem/1 'Sofia Sans',sans-serif;min-height:40px;padding:0 16px;border:0;border-radius:4px;background:#1b3fb4;color:#fff;cursor:pointer}
+.after{margin-top:18px}
+footer{margin-top:clamp(56px,8vw,96px);border-top:3px solid var(--line);padding:32px 0 48px;color:var(--soft)}
+footer p+p{margin-top:10px}
+@media (max-width:760px){.split,.stories{grid-template-columns:minmax(0,1fr)}.stories article:first-child{grid-row:auto}.stories article:first-child h3{font-size:1.4rem}.speeds button{grid-template-columns:minmax(0,1fr) auto;gap:6px 16px;padding:10px 0}.bar{grid-column:1/-1;grid-row:2}.spectrum svg{width:640px;margin-left:calc(50vw - 355px)}.ticks{font-size:25px}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header data-width="wide">
+<nav class="in"><a href="https://github.com/Protkan1/ar9271"><span lang="en">Source code on GitHub</span><span lang="tr">Kaynak kodu GitHub’da</span></a>
+<div class="lang" role="group" aria-label="Language / Dil"><button type="button" data-lang="tr" aria-pressed="false"><bdi>Türkçe</bdi></button><button type="button" data-lang="en" aria-pressed="true"><bdi>English</bdi></button></div></nav>
+<div class="in hero">
+<h1><span lang="en">macOS had no driver for this Wi-Fi adapter. Now it does.</span><span lang="tr">macOS’un bu Wi-Fi adaptörü için sürücüsü yoktu. Artık var.</span></h1>
+<p lang="en"><strong>ar9271</strong> is a Wi-Fi driver written in Rust that runs as an ordinary process, without a kernel extension. It brings USB adapters with the Atheros AR9271 chip, such as the <span class="nb">TP-Link</span> TL-WN722N v1, to macOS 14.</p><p lang="tr"><strong>ar9271</strong>, Rust ile yazılmış bir Wi-Fi sürücüsü. Çekirdek eklentisi olmadan, sıradan bir program olarak çalışır. <span class="nb">TP-Link</span> TL-WN722N v1 gibi Atheros AR9271 çipli USB adaptörleri macOS 14’te kullanılır hale getirir.</p>
+</div>
+<div class="spectrum"><svg viewBox="0 0 1200 266" aria-hidden="true"><g class="others"><path d="M-49.6,230.0 L38.5,211.2 L77.2,192.5 L91.3,96.0 L326.1,96.0 L340.2,192.5 L378.9,211.2 L467.0,230.0Z"/><path d="M15.7,230.0 L103.7,211.2 L142.4,192.5 L156.5,96.0 L391.3,96.0 L405.4,192.5 L444.1,211.2 L532.2,230.0Z"/><path d="M80.9,230.0 L168.9,211.2 L207.7,192.5 L221.7,96.0 L456.5,96.0 L470.6,192.5 L509.3,211.2 L597.4,230.0Z"/><path d="M146.1,230.0 L234.1,211.2 L272.9,192.5 L287.0,96.0 L521.7,96.0 L535.8,192.5 L574.6,211.2 L662.6,230.0Z"/><path d="M211.3,230.0 L299.3,211.2 L338.1,192.5 L352.2,96.0 L587.0,96.0 L601.0,192.5 L639.8,211.2 L727.8,230.0Z"/><path d="M276.5,230.0 L364.6,211.2 L403.3,192.5 L417.4,96.0 L652.2,96.0 L666.3,192.5 L705.0,211.2 L793.0,230.0Z"/><path d="M341.7,230.0 L429.8,211.2 L468.5,192.5 L482.6,96.0 L717.4,96.0 L731.5,192.5 L770.2,211.2 L858.3,230.0Z"/><path d="M407.0,230.0 L495.0,211.2 L533.7,192.5 L547.8,96.0 L782.6,96.0 L796.7,192.5 L835.4,211.2 L923.5,230.0Z"/><path d="M472.2,230.0 L560.2,211.2 L599.0,192.5 L613.0,96.0 L847.8,96.0 L861.9,192.5 L900.7,211.2 L988.7,230.0Z"/><path d="M537.4,230.0 L625.4,211.2 L664.2,192.5 L678.3,96.0 L913.0,96.0 L927.1,192.5 L965.9,211.2 L1053.9,230.0Z"/><path d="M602.6,230.0 L690.7,211.2 L729.4,192.5 L743.5,96.0 L978.3,96.0 L992.3,192.5 L1031.1,211.2 L1119.1,230.0Z"/><path d="M667.8,230.0 L755.9,211.2 L794.6,192.5 L808.7,96.0 L1043.5,96.0 L1057.6,192.5 L1096.3,211.2 L1184.3,230.0Z"/><path d="M733.0,230.0 L821.1,211.2 L859.8,192.5 L873.9,96.0 L1108.7,96.0 L1122.8,192.5 L1161.5,211.2 L1249.6,230.0Z"/></g><path class="ours narrow" d="M276.5,230.0 L364.6,200.3 L403.3,170.6 L417.4,18.0 L652.2,18.0 L666.3,170.6 L705.0,200.3 L793.0,230.0Z"/><path class="ours wide" d="M120.0,230.0 L305.9,200.3 L387.7,170.6 L417.4,18.0 L913.0,18.0 L942.8,170.6 L1024.6,200.3 L1210.4,230.0Z"/><line x1="0" x2="1200" y1="230" y2="230"/><g class="ticks"><text x="208.7" y="256">1</text><text x="273.9" y="256">2</text><text x="339.1" y="256">3</text><text x="404.3" y="256">4</text><text x="469.6" y="256">5</text><text x="534.8" y="256">6</text><text x="600.0" y="256">7</text><text x="665.2" y="256">8</text><text x="730.4" y="256">9</text><text x="795.7" y="256">10</text><text x="860.9" y="256">11</text><text x="926.1" y="256">12</text><text x="991.3" y="256">13</text></g></svg></div>
+<div class="in">
+<p class="caption" lang="en">The 2.4 GHz band with its 13 channels. In amber, an example of what the driver uses. Choose a version of it:</p><p class="caption" lang="tr">2,4 GHz bandı ve 13 kanalı. Sarı olan, sürücünün kullandığı yere bir örnek. Sürücünün bir halini seçin:</p>
+<div class="speeds"><button type="button" data-width="narrow" aria-pressed="false"><span class="what"><span lang="en">First working connection</span><span lang="tr">Çalışan ilk bağlantı</span></span><span class="bar" style="--v:0.0084"></span><span class="num"><span lang="en">0.7 Mbps</span><span lang="tr">0,7 Mbps</span></span></button><button type="button" data-width="narrow" aria-pressed="false"><span class="what"><span lang="en">Accepts aggregated frames</span><span lang="tr">Birleştirilmiş paketleri kabul ediyor</span></span><span class="bar" style="--v:0.4819"></span><span class="num"><span lang="en">40 Mbps</span><span lang="tr">40 Mbps</span></span></button><button type="button" data-width="wide" aria-pressed="true"><span class="what"><span lang="en">Twice the channel width, and sends aggregated frames too</span><span lang="tr">İki kat geniş kanal, göndermede de birleştirme</span></span><span class="bar" style="--v:1.0000"></span><span class="num"><span lang="en">76–83 Mbps</span><span lang="tr">76–83 Mbps</span></span></button></div>
+</div>
+</header>
+<main class="in">
+<section class="split"><div><h2><span lang="en">What it does</span><span lang="tr">Neler yapar?</span></h2><ul><li><span lang="en">WPA2, WPA3-Personal and open networks</span><span lang="tr">WPA2, WPA3-Personal ve şifresiz ağlar</span></li><li><span lang="en">Connects by itself when the Mac starts</span><span lang="tr">Mac açılınca kendiliğinden bağlanır</span></li><li><span lang="en">IPv4 and IPv6</span><span lang="tr">IPv4 ve IPv6</span></li><li><span lang="en">Password and QR code of the joined network, for your phone</span><span lang="tr">Telefonunuz için, bağlı olunan ağın parolası ve karekodu</span></li><li><span lang="en">Updates only when you ask, and can go back a version</span><span lang="tr">Yalnızca siz isteyince güncellenir, önceki sürüme dönebilir</span></li></ul></div>
+<figure><img src="menu.png" width="978" height="556" alt="ar9271"><figcaption><span lang="en">The menu in Terminal. The program speaks Turkish; the network name and address here are made up.</span><span lang="tr">Terminal’deki menü. Buradaki ağ adı ve adres örnektir.</span></figcaption></figure></section>
+<section class="split"><div><h2><span lang="en">From Safari to the air</span><span lang="tr">Safari’den havaya</span></h2><p lang="en">The two filled steps are this project. What handles radio frames from strangers has the fewest rights.</p><p lang="tr">Dolu iki adım bu projenin kendisi. Yabancıların yolladığı telsiz çerçevelerini işleyen kısım, en az yetkisi olan kısım.</p></div><ol style="margin-top:0"><li><h3><span lang="en">Safari and other apps</span><span lang="tr">Safari ve diğer uygulamalar</span></h3><p lang="en">See an ordinary network.</p><p lang="tr">Sıradan bir ağ görürler.</p><p class="via"><span lang="en">Ordinary connections</span><span lang="tr">Sıradan bağlantılar</span></p></li><li><h3><span lang="en">macOS</span><span lang="tr">macOS</span></h3><p lang="en">Gets its address and routes traffic by itself.</p><p lang="tr">Adresini kendisi alır, trafiği kendisi yönlendirir.</p><p class="via"><span lang="en">A virtual Ethernet cable</span><span lang="tr">Sanal bir Ethernet kablosu</span></p></li><li class="us"><h3><span lang="en">Service, as root</span><span lang="tr">Servis, root olarak</span></h3><p lang="en">Keeps the saved networks and the virtual interface. It treats the driver as untrusted.</p><p lang="tr">Kayıtlı ağları ve sanal arabirimi tutar. Sürücüye güvenmez.</p><p class="via"><span lang="en">Ethernet frames</span><span lang="tr">Ethernet çerçeveleri</span></p></li><li class="us"><h3><span lang="en">Driver, as nobody in a sandbox</span><span lang="tr">Sürücü, sandbox içinde ve yetkisiz</span></h3><p lang="en">Does the Wi-Fi: 802.11n, WPA2, WPA3, encryption. It cannot open users’ files, start programs or use the network on its own.</p><p lang="tr">Wi-Fi’ın kendisi: 802.11n, WPA2, WPA3, şifreleme. Kullanıcıların dosyalarını açamaz, program başlatamaz, kendi başına ağ kullanamaz.</p><p class="via"><span lang="en">USB</span><span lang="tr">USB</span></p></li><li><h3><span lang="en">AR9271 adapter</span><span lang="tr">AR9271 adaptör</span></h3><p lang="en">Runs its open firmware and the radio.</p><p lang="tr">Açık kaynaklı firmware’ini ve telsizi çalıştırır.</p><p class="via"><span lang="en">2.4 GHz</span><span lang="tr">2,4 GHz</span></p></li><li><h3><span lang="en">Router</span><span lang="tr">Modem</span></h3></li></ol></section>
+<section><h2><span lang="en">Three problems on the way</span><span lang="tr">Yolda çıkan üç sorun</span></h2><div class="stories"><article><h3><span lang="en">Nothing was lost, and it was still slow</span><span lang="tr">Hiç kayıp yoktu, yine de yavaştı</span></h3><p lang="en">Every frame arrived, yet the router delivered 0.7 Mbps. A recording of the Linux driver’s USB traffic showed why: this router sends single frames at 1 or 6 Mbps and saves its high rates for aggregated ones, which this driver was declining. Accepting them, with a buffer that puts them in order, gave 40 Mbps.</p><p lang="tr">Her çerçeve ulaşıyordu ama modem 0,7 Mbps veriyordu. Linux sürücüsünün USB trafiği kaydedilince neden ortaya çıktı: bu modem tek tek çerçeveleri 1 ya da 6 Mbps ile yolluyor, yüksek hızları birleştirilmiş olanlara saklıyor. Bu sürücü onları reddediyordu. Kabul edip gelenleri sıraya dizince hız 40 Mbps oldu.</p></article><article><h3><span lang="en">An empty packet froze the adapter</span><span lang="tr">Boş bir paket adaptörü donduruyordu</span></h3><p lang="en">A USB transfer whose length is a multiple of 512 bytes ends with an empty packet, and the adapter hung on it. Four bytes of padding avoid that length.</p><p lang="tr">Uzunluğu 512 baytın katı olan bir USB aktarımı boş bir paketle biter, adaptör de o pakette takılıyordu. Dört baytlık dolgu bu uzunluğu önlüyor.</p></article><article><h3><span lang="en">One forged frame could stall a connection</span><span lang="tr">Tek bir sahte çerçeve bağlantıyı dondurabiliyordu</span></h3><p lang="en">A simulated attack moved the sequence numbers ahead, so that real frames counted as old. Now a frame has to prove genuine first, and a test keeps it that way.</p><p lang="tr">Bir saldırı benzetimi sıra numaralarını ileri sardı, gerçek çerçeveler eski sayıldı. Artık çerçeve önce gerçek olduğunu kanıtlıyor. Bunun böyle kalmasını bir test sağlıyor.</p></article></div></section>
+<section class="split"><div><h2><span lang="en">Security</span><span lang="tr">Güvenlik</span></h2></div><ul><li><span lang="en">The driver learns the key of one network, the one it joins. The others stay with the service.</span><span lang="tr">Sürücü tek bir ağın, bağlandığı ağın anahtarını öğrenir. Diğerleri serviste kalır.</span></li><li><span lang="en">A network saved with WPA3 is never joined with WPA2, and an open network cannot pose as a protected one.</span><span lang="tr">WPA3 ile kaydedilen ağa WPA2 ile bağlanmaz. Şifresiz bir ağ, şifreli bir ağın yerine geçemez.</span></li><li><span lang="en">Every build faces simulated attacks: KRACK, FragAttacks, forged handshakes and 240,000 damaged frames.</span><span lang="tr">Her derleme saldırı benzetimlerinden geçer: KRACK, FragAttacks, sahte el sıkışmalar ve bozulmuş 240.000 çerçeve.</span></li><li><span lang="en">Saved passwords are in a file that only root can read. It is not encrypted by itself, so turn FileVault on.</span><span lang="tr">Kayıtlı parolalar yalnızca root’un okuyabildiği bir dosyadadır. Dosya kendi başına şifreli değildir, FileVault’u açın.</span></li></ul></section>
+<section class="split"><div><h2><span lang="en">Known limits</span><span lang="tr">Bilinen eksikler</span></h2></div><ul><li><span lang="en">Tried on real hardware with one adapter, one Intel computer with macOS 14 and two WPA2 access points. Open networks and WPA3 have only met the simulated one.</span><span lang="tr">Gerçek donanımda bir adaptör, macOS 14’lü bir Intel bilgisayar ve iki WPA2 erişim noktasıyla denendi. Şifresiz ağlar ve WPA3 yalnızca sahte erişim noktasıyla test edildi.</span></li><li><span lang="en">Not yet tried with System Integrity Protection fully turned on.</span><span lang="tr">Sistem Bütünlüğü Koruması (SIP) tamamen açıkken henüz denenmedi.</span></li><li><span lang="en">2.4 GHz only, as the chip has no 5 GHz. No hidden networks or company logins.</span><span lang="tr">Yalnızca 2,4 GHz, çünkü çipte 5 GHz yok. Gizli ağlar ve kurumsal giriş desteklenmiyor.</span></li><li><span lang="en">The built-in Wi-Fi is off while the adapter is connected.</span><span lang="tr">Adaptör bağlıyken dahili Wi-Fi kapalıdır.</span></li><li><span lang="en">Updates have no signature of their own yet. Their security rests on the GitHub account.</span><span lang="tr">Güncellemelerin henüz ayrı bir imzası yok. Güvenlikleri GitHub hesabına bağlı.</span></li></ul></section>
+<section id="install"><h2><span lang="en">Install</span><span lang="tr">Kurulum</span></h2><p class="after" lang="en">You need an Intel Mac with macOS 14, the adapter, and another connection for the download. The program is not signed by Apple.</p><p class="after" lang="tr">macOS 14’lü bir Intel Mac, adaptör ve indirmek için başka bir bağlantı gerekir. Program Apple tarafından imzalı değildir.</p>
+<div class="cmd"><button id="copy" type="button"><span lang="en">Copy</span><span lang="tr">Kopyala</span></button><pre tabindex="0"><code>curl -LO https://github.com/Protkan1/ar9271/releases/latest/download/ar9271-macos-x86_64.tar.gz
+curl -LO https://github.com/Protkan1/ar9271/releases/latest/download/ar9271-macos-x86_64.tar.gz.sha256
+shasum -a 256 -c ar9271-macos-x86_64.tar.gz.sha256
+tar -xzf ar9271-macos-x86_64.tar.gz
+./ar9271 install</code></pre></div>
+<p class="after" lang="en">After that, <code>ar9271</code> opens the menu. <code>ar9271 uninstall</code> removes everything again.</p><p class="after" lang="tr">Bundan sonra <code>ar9271</code> menüyü açar. <code>ar9271 uninstall</code> her şeyi geri siler.</p></section>
+</main>
+<footer><div class="in">
+<p><span lang="en">Built on the work of OpenBSD’s <code>athn</code>, Linux’s <code>ath9k</code> and the open firmware of Qualcomm Atheros. <a href="https://github.com/Protkan1/ar9271/blob/main/LICENSE">ISC licence</a>.</span><span lang="tr">OpenBSD’nin <code>athn</code>, Linux’un <code>ath9k</code> sürücüsü ve Qualcomm Atheros’un açık firmware’i üzerine kurulu. <a href="https://github.com/Protkan1/ar9271/blob/main/LICENSE">ISC lisansı</a>.</span></p>
+<p><span lang="en">Developed together with an AI assistant, Claude. All tests on real hardware were done by hand.</span><span lang="tr">Bir yapay zekâ yardımcısı olan Claude ile birlikte geliştirildi. Gerçek donanımdaki bütün denemeler elle yapıldı.</span></p>
+</div></footer>
+<script>
+var root = document.documentElement;
+var titles = { en: 'ar9271, a Wi-Fi driver for macOS', tr: 'ar9271, macOS için bir Wi-Fi sürücüsü' };
+function press(buttons, chosen) {
+  buttons.forEach(function (b) { b.setAttribute('aria-pressed', b === chosen); });
+}
+var langs = document.querySelectorAll('.lang button');
+function show(lang) {
+  root.lang = lang;
+  document.title = titles[lang];
+  press(langs, document.querySelector('.lang [data-lang=' + lang + ']'));
+}
+langs.forEach(function (b) {
+  b.onclick = function () {
+    show(b.dataset.lang);
+    try { localStorage.setItem('lang', b.dataset.lang); } catch (e) {}
+  };
+});
+show(root.lang);
+var speeds = document.querySelectorAll('.speeds button');
+speeds.forEach(function (b) {
+  b.onclick = function () {
+    press(speeds, b);
+    document.querySelector('header').dataset.width = b.dataset.width;
+  };
+});
+var copy = document.getElementById('copy'), label = copy.innerHTML;
+copy.onclick = function () {
+  navigator.clipboard.writeText(document.querySelector('pre').textContent).then(function () {
+    copy.textContent = root.lang === 'tr' ? 'Kopyalandı' : 'Copied';
+    setTimeout(function () { copy.innerHTML = label; }, 1800);
+  });
+};
+</script>
+</body>
+</html>

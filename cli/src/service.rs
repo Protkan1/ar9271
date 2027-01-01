@@ -2,8 +2,8 @@
 //!
 //! launchd starts `ar9271 daemon` as root. That process keeps the interface
 //! and starts the driver as `nobody`, which is the part that handles what
-//! comes over the air. The network's key is in a file that only root can
-//! read. It is the key derived from the password, not the password itself.
+//! comes over the air. The networks' keys and passwords are in files
+//! that only root can read.
 //!
 //! The System keychain would be worse: an entry that a service can use
 //! without a question on the screen has to trust the `security` program, and

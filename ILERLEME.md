@@ -58,7 +58,7 @@
     - Açık: güncellemelerin GitHub'dan bağımsız bir anahtarla imzalanması.
   - Parola ve karekod (0.8.0): `ar9271 share` ya da menüden. Yalnızca bağlı olunan ağı gösterir ve bu Mac'in parolasını ister; servisin soketi bunun için yeterli değil, çünkü onu yöneticinin her programı açabilir. Ayrı bir ekranda gösterilir, pencerede iz bırakmaz.
     - Bunun için WPA2 parolası da artık saklanıyor (önceden yalnızca ondan türetilen anahtar), yalnızca root'un okuyabildiği dosyada. Sürücüye verilmiyor. Eski sürümle eklenen ağların parolası bir kez soruluyor.
-  - Bilinen kalan riskler: güncellemenin güvenliği GitHub hesabına bağlı (HTTPS ve SHA-256 var, ayrı bir imza yok). Kullanıcı hesabında çalışan kötü bir program `sudo` parolasını her programda olduğu gibi burada da kandırarak alabilir. Sürücü, bağlanacağı ağı seçebilmek için kayıtlı ağların anahtarlarının hepsini alıyor.
+  - Bilinen kalan riskler: güncellemenin güvenliği GitHub hesabına bağlı (HTTPS ve SHA-256 var, ayrı bir imza yok). Kullanıcı hesabında çalışan kötü bir program `sudo` parolasını her programda olduğu gibi burada da kandırarak alabilir.
 - **Aşama 7: geçti (31.12.2026).** Mac yeniden başlayınca kendiliğinden bağlanıyor. `ar9271 install` ve `ar9271 uninstall`.
   - Komutlar: `scan`, `connect`, `disconnect`, `status`, `forget`. Hizmetle yalnızca yöneticilerin açabildiği bir soket üzerinden konuşuyorlar. Birden çok ağ kaydedilebiliyor. Bağlıyken tarama bağlantıyı koparmadan yapılıyor (donanımda henüz denenmedi).
   - macOS açılış sırasında `ipconfig set` ile kurulan servisi siliyor ve arabirimi kapatıyor (`flags=8802`). Program bunu izliyor, 10-15 saniyede yeniden açıp ayarlıyor. Yeniden başlatmayla doğrulandı.
