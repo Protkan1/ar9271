@@ -573,6 +573,14 @@ pub(crate) mod tests {
         }
 
         /// Checks message 2 and returns the temporal key.
+        /// Whether message 2 answers the last message 1.
+        pub(crate) fn expects(&self, frame: &[u8]) -> bool {
+            let m = Message::parse(frame).unwrap();
+            let nonces = (&self.nonce, &m.nonce);
+            let keys = derive(self.method, &self.master, (self.ap, self.sta), nonces);
+            m.replay == self.replay && m.verify(self.method, &keys.confirmation)
+        }
+
         pub(crate) fn second(&mut self, frame: &[u8]) -> [u8; 16] {
             let m = Message::parse(frame).unwrap();
             assert_eq!(m.info, PAIRWISE | MIC | self.method.version());

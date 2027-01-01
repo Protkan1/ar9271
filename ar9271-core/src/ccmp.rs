@@ -168,8 +168,22 @@ impl RxKey {
         *self.key == *key
     }
 
+    /// Whether `open` would accept a frame. Changes nothing.
+    pub fn is_genuine(&self, frame: &[u8], header_len: usize) -> bool {
+        self.decrypt(frame, header_len).is_ok()
+    }
+
     /// Opens a protected frame and returns its body.
     pub fn open(&mut self, frame: &[u8], header_len: usize) -> Result<Vec<u8>, CcmpError> {
+        let (counter, pn, body) = self.decrypt(frame, header_len)?;
+        self.last[counter] = pn;
+        self.highest = self.highest.max(pn);
+        self.opened += 1;
+        Ok(body)
+    }
+
+    /// Counter, packet number and body of a frame that is not repeated.
+    fn decrypt(&self, frame: &[u8], header_len: usize) -> Result<(usize, u64, Vec<u8>), CcmpError> {
         let (header, rest) = frame
             .split_at_checked(header_len)
             .ok_or(CcmpError::Malformed)?;
@@ -182,8 +196,7 @@ impl RxKey {
         } else {
             usize::from(tid(header))
         };
-        let last = &mut self.last[counter];
-        if pn <= *last {
+        if pn <= self.last[counter] {
             return Err(CcmpError::Replay);
         }
         let (body, mic) = rest[HEADER_LEN..].split_at(rest.len() - HEADER_LEN - MIC_LEN);
@@ -196,10 +209,7 @@ impl RxKey {
                 mic.into(),
             )
             .map_err(|_| CcmpError::Integrity)?;
-        *last = pn;
-        self.highest = self.highest.max(pn);
-        self.opened += 1;
-        Ok(body)
+        Ok((counter, pn, body))
     }
 }
 

@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "ar9271"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "ar9271-core",
  "env_logger",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "ar9271-core"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "aes",
  "aes-kw",

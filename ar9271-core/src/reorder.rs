@@ -2,6 +2,10 @@
 //!
 //! The access point sends many frames at once and repeats only the missing
 //! ones, so they arrive out of order. The chip acknowledges them by itself.
+//!
+//! Requests about sessions are not authenticated with WPA2. So they only
+//! count once a frame agrees with them, or anybody could make us take the
+//! next thousands of frames for old ones.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -21,6 +25,10 @@ pub struct Reorder {
     next: u16,
     /// Frames from `next` on; as long as the window.
     held: VecDeque<Option<Held>>,
+    /// No frame came yet, so `next` is only what was announced.
+    fresh: bool,
+    /// Frames before this one will not be repeated, it was said.
+    given_up: Option<u16>,
 }
 
 fn distance(from: u16, to: u16) -> u16 {
@@ -37,6 +45,8 @@ impl Reorder {
         Reorder {
             next: next % SEQUENCES,
             held: (0..window).map(|_| None).collect(),
+            fresh: true,
+            given_up: None,
         }
     }
 
@@ -71,6 +81,18 @@ impl Reorder {
     pub fn push(&mut self, sequence: u16, frame: Vec<u8>, now: Instant) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         let sequence = sequence % SEQUENCES;
+        if std::mem::take(&mut self.fresh) && distance(self.next, sequence) >= self.window() {
+            self.next = sequence;
+        }
+        if let Some(next) = self.given_up {
+            let skipped = distance(self.next, next);
+            if skipped >= self.window() {
+                self.given_up = None;
+            } else if skipped <= distance(self.next, sequence) {
+                self.given_up = None;
+                self.skip_to(next, &mut out);
+            }
+        }
         let ahead = distance(self.next, sequence);
         if ahead >= SEQUENCES / 2 {
             // Already handed on, or given up.
@@ -92,10 +114,16 @@ impl Reorder {
     pub fn move_to(&mut self, next: u16) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         let next = next % SEQUENCES;
-        if distance(self.next, next) < SEQUENCES / 2 {
-            self.skip_to(next, &mut out);
-            self.advance(&mut out);
+        let skipped = distance(self.next, next);
+        if skipped == 0 || skipped > self.window() {
+            return out;
         }
+        // As far as there are frames; the rest when the next one comes.
+        let held = self.held.iter().rposition(Option::is_some);
+        let held = held.map_or(0, |at| at as u16 + 1);
+        self.skip_to((self.next + skipped.min(held)) % SEQUENCES, &mut out);
+        self.advance(&mut out);
+        self.given_up = Some(next);
         out
     }
 

@@ -46,6 +46,9 @@
     - Sürücü artık aynı kullanıcıyla çalışan başka süreçlere sinyal yollayamıyor.
     - IPv6 vermeyen ağlarda 5 saniyede bir yapılan arama seyrekleştirildi.
   - Günlükte artık tarih ve saat var, Mac'in uyuduğu da yazılıyor. IPv6 donanımda çalıştı; hız 81,3 / 50,5 Mbps (01.01.2027). Bir kez "neden 6" ile kopma görüldü, 2 saniyede geri geldi, nedeni henüz bilinmiyor.
+  - Saldırı benzetimi (0.6.2). Havadan deneme için ikinci bir Wi-Fi cihazı yok, bu yüzden saldırılar sahte erişim noktasıyla doğrudan sürücünün koduna yapılıyor (`station.rs` testleri): KRACK (el sıkışma ve veri tekrarı), FragAttacks (parça, birleşik çerçeve, şifresiz çerçeve), sahte ilk mesaj, sahte "bağlantıyı kes", sahte sıra numaraları, bozulmuş 240.000 çerçeve ve bozulmuş el sıkışmalar.
+    - Bulunan: WPA2'de tek bir sahte çerçeve sıra numarasını ileri sarabiliyordu, ardından gelen gerçek çerçeveler eski sayılıp atılıyordu. Veri sızdırmıyordu ama bağlantıyı bir süre donduruyordu. Artık önce çerçevenin gerçekliği denetleniyor, sıraya sonra giriyor. Şifresiz ağda bu mümkün değil.
+    - Kalan: WPA2'de sahte "bağlantıyı kes" işe yarar (standardın eksiği), sürücü yeniden bağlanır. Gerçek havada deneme yapılmadı.
   - Bilinen kalan riskler: güncellemenin güvenliği GitHub hesabına bağlı (HTTPS ve SHA-256 var, ayrı bir imza yok). Kullanıcı hesabında çalışan kötü bir program `sudo` parolasını her programda olduğu gibi burada da kandırarak alabilir. Sürücü, bağlanacağı ağı seçebilmek için kayıtlı ağların anahtarlarının hepsini alıyor.
 - **Aşama 7: geçti (31.12.2026).** Mac yeniden başlayınca kendiliğinden bağlanıyor. `ar9271 install` ve `ar9271 uninstall`.
   - Komutlar: `scan`, `connect`, `disconnect`, `status`, `forget`. Hizmetle yalnızca yöneticilerin açabildiği bir soket üzerinden konuşuyorlar. Birden çok ağ kaydedilebiliyor. Bağlıyken tarama bağlantıyı koparmadan yapılıyor (donanımda henüz denenmedi).

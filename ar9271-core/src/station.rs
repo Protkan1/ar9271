@@ -1177,10 +1177,27 @@ impl<T: Transport> Station<T> {
     }
 
     /// Puts frames of a block acknowledgement session in order first.
-    fn order(&mut self, frame: Vec<u8>) -> Result<(), StationError> {
+    fn order(&mut self, mut frame: Vec<u8>) -> Result<(), StationError> {
+        // The chip aligns the body to four bytes.
+        let Some(header_len) = ccmp::header_len(&frame) else {
+            return Ok(());
+        };
+        let aligned = header_len.next_multiple_of(4);
+        if frame.len() < aligned {
+            return Ok(());
+        }
+        frame.drain(header_len..aligned);
+
+        // Others must not have a say in the order.
+        let genuine = match (&self.method, &self.rx_key) {
+            (None, _) => true,
+            (_, Some(key)) => frame[1] & PROTECTED != 0 && key.is_genuine(&frame, header_len),
+            (_, None) => false,
+        };
         let single = frame[0] & (QOS | NO_DATA) != QOS
             || frame[1] & (TO_DS | FROM_DS) != FROM_DS
-            || frame[4..10] != self.own.0;
+            || frame[4..10] != self.own.0
+            || !genuine;
         let session = match frame.get(MANAGEMENT_HEADER) {
             Some(control) if !single => self.sessions.get_mut(usize::from(control & 0x0f)),
             _ => None,
@@ -1196,13 +1213,13 @@ impl<T: Transport> Station<T> {
     }
 
     fn release(&mut self, frames: Vec<Vec<u8>>) -> Result<(), StationError> {
-        for mut frame in frames {
-            self.data(&mut frame)?;
+        for frame in frames {
+            self.data(&frame)?;
         }
         Ok(())
     }
 
-    fn data(&mut self, frame: &mut Vec<u8>) -> Result<(), StationError> {
+    fn data(&mut self, frame: &[u8]) -> Result<(), StationError> {
         let group = frame[4] & 1 != 0;
         if frame[1] & (TO_DS | FROM_DS) != FROM_DS
             || frame[0] & NO_DATA != 0
@@ -1215,13 +1232,6 @@ impl<T: Transport> Station<T> {
         let Some(header_len) = ccmp::header_len(frame) else {
             return Ok(());
         };
-        // The chip aligns the body to four bytes.
-        let padding = header_len.next_multiple_of(4) - header_len;
-        if frame.len() < header_len + padding {
-            return Ok(());
-        }
-        frame.drain(header_len..header_len + padding);
-
         // Never negotiated, and known ways to smuggle frames in.
         let fragment = frame[1] & MORE_FRAGMENTS != 0 || frame[22] & 0x0f != 0;
         let aggregate = frame[0] & QOS != 0 && frame[header_len - 2] & 0x80 != 0;
@@ -1523,6 +1533,11 @@ mod tests {
         later: usize,
         commits: usize,
         exchange: Option<sae::Shared>,
+        strangers: usize,
+        /// Numbers the frames to one station from here on.
+        sequence: Option<u16>,
+        /// Damaged copies go out before every frame.
+        noise: Option<Dice>,
     }
 
     impl FakeAp {
@@ -1552,10 +1567,20 @@ mod tests {
                 later: 0,
                 commits: 0,
                 exchange: None,
+                strangers: 0,
+                sequence: None,
+                noise: None,
             }
         }
 
         fn transmit(&mut self, frame: &[u8]) {
+            if let Some(mut dice) = self.noise.take() {
+                for _ in 0..dice.below(4) {
+                    let bad = dice.damage(frame);
+                    self.transmit(&bad);
+                }
+                self.noise = Some(dice);
+            }
             let mut frame = frame.to_vec();
             if frame[0] & 0x8c == 0x88 {
                 frame.splice(26..26, [0, 0]);
@@ -1603,6 +1628,10 @@ mod tests {
             let mut header = header([FC_DATA, FROM_DS], to, AP, Mac(HOST));
             if !group {
                 header[0] |= QOS;
+                if let Some(n) = &mut self.sequence {
+                    header[22..].copy_from_slice(&(*n << 4).to_le_bytes());
+                    *n = (*n + 1) % 4096;
+                }
                 header.extend([0, 0]);
             }
             let body = [&SNAP, &[0x08, 0x00][..], payload].concat();
@@ -1745,14 +1774,19 @@ mod tests {
             }
             let message = &body[8..];
             // Message 2 carries the RSN element, message 4 nothing.
-            if message.len() > 99 {
+            if message.len() > 99 && (self.keys.is_some() || !self.auth.expects(message)) {
+                // The answer to somebody else.
+                self.strangers += 1;
+            } else if message.len() > 99 {
                 self.temporal = self.auth.second(message);
                 self.third();
             } else if self.lose_fourth {
                 self.lose_fourth = false;
                 self.third();
             } else {
-                self.auth.confirm(message, self.keys.is_none());
+                let pairwise = message[6] & 8 != 0;
+                assert!(pairwise || self.keys.is_some());
+                self.auth.confirm(message, pairwise);
                 if self.keys.is_none() {
                     self.keys = Some((
                         TxKey::new(self.temporal.into(), 0),
@@ -1929,7 +1963,7 @@ mod tests {
             got.push(frame[14]);
         }
         assert_eq!(got, [0, 1, 2, 3, 4, 6, 7]);
-        assert_eq!(station.counters().replayed, 0);
+        assert_eq!(station.counters().replayed, 1);
 
         // Too late, and a request that closes the session.
         let ap = &mut station.chip.transport;
@@ -2477,5 +2511,344 @@ mod tests {
         // Requires 802.11n.
         n.rates.push(NEEDS_802_11N);
         assert!(check(&n).is_ok());
+    }
+
+    /// Repeatable pseudo-random numbers.
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 16) as usize % limit
+        }
+
+        /// Changes, cuts or extends a frame.
+        fn damage(&mut self, frame: &[u8]) -> Vec<u8> {
+            let mut out = frame.to_vec();
+            for _ in 0..=self.below(3) {
+                match self.below(8) {
+                    0 => out.truncate(self.below(out.len() + 1).max(26)),
+                    1 => {
+                        let more = self.below(40);
+                        out.extend((0..more).map(|_| self.below(256) as u8));
+                    }
+                    2 => {
+                        let at = self.below(out.len());
+                        out[at] = self.below(256) as u8;
+                    }
+                    // Mostly where it hurts: the header and what follows it.
+                    3..6 => {
+                        let at = self.below(out.len().min(48));
+                        out[at] ^= 1 << self.below(8);
+                    }
+                    _ => {
+                        let at = self.below(out.len());
+                        out[at] ^= 1 << self.below(8);
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    /// What the access point has on the air, as a listener records it.
+    fn recorded(ap: &mut FakeAp, sending: impl FnOnce(&mut FakeAp)) -> Vec<u8> {
+        sending(ap);
+        ap.air.pop_back().unwrap()
+    }
+
+    fn everything(station: &mut Station<FakeAp>) -> Vec<Vec<u8>> {
+        let mut got = Vec::new();
+        while let Some(frame) = station.receive(soon()).unwrap() {
+            got.push(frame);
+        }
+        got
+    }
+
+    /// Repeated handshake messages must not make packet numbers start again
+    /// (CVE-2017-13077 to 13082). The fake access point panics if one comes
+    /// twice.
+    #[test]
+    fn krack() {
+        for sae in [false, true] {
+            let mut station = match sae {
+                true => join_sae(true, b"password", |_| {}).unwrap(),
+                false => join(FakeAp::new(MASTER)).unwrap(),
+            };
+            let out = [&HOST[..], &STA.0, &[8, 0], b"out"].concat();
+            station.send(&out).unwrap();
+            let ap = &mut station.chip.transport;
+            let data = recorded(ap, |ap| ap.deliver(false, b"data"));
+            let to_all = recorded(ap, |ap| ap.deliver(true, b"to all"));
+            // The access point repeats message 3, as if 4 was lost.
+            let third = recorded(ap, FakeAp::third);
+            for frame in [&data, &to_all, &third] {
+                ap.air.push_back(frame.clone());
+            }
+            assert_eq!(everything(&mut station).len(), 2);
+            station.send(&out).unwrap();
+            // The attacker repeats everything.
+            for _ in 0..3 {
+                let ap = &mut station.chip.transport;
+                for frame in [&third, &data, &to_all] {
+                    ap.air.push_back(frame.clone());
+                }
+                assert!(everything(&mut station).is_empty());
+                station.send(&out).unwrap();
+            }
+            // A new key for everybody, and then the message again.
+            let ap = &mut station.chip.transport;
+            let update = ap.auth.group(2, [8; 16]);
+            let update = recorded(ap, |ap| ap.eapol(&update));
+            ap.group = TxKey::new([8; 16].into(), 2);
+            let to_all = recorded(ap, |ap| ap.deliver(true, b"new key"));
+            for frame in [&update, &to_all, &update, &to_all] {
+                ap.air.push_back(frame.clone());
+            }
+            assert_eq!(everything(&mut station).len(), 1);
+            station.send(&out).unwrap();
+            assert_eq!(station.chip.transport.got.len(), 6);
+        }
+    }
+
+    /// Anybody can send message 1. It must not disturb what is there.
+    #[test]
+    fn forged_first_messages() {
+        let mut station = join(FakeAp::new(MASTER)).unwrap();
+        for n in 0..20 {
+            let mut stranger = Authenticator::new(Method::Psk, [n; 32], AP, STA);
+            let mut first = stranger.first();
+            // The highest possible counter, and a number used once.
+            first[9..17].fill(0xff);
+            first[17..49].fill(n);
+            let clear = [&SNAP, &ETHERTYPE_EAPOL.to_be_bytes()[..], &first].concat();
+            let frame = [header([FC_DATA, FROM_DS], STA, AP, AP), clear].concat();
+            let ap = &mut station.chip.transport;
+            ap.transmit(&frame);
+            let update = ap.auth.group(2, [n; 16]);
+            ap.eapol(&update);
+            ap.group = TxKey::new([n; 16].into(), 2);
+            ap.deliver(true, b"to all");
+            ap.deliver(false, b"data");
+            assert_eq!(everything(&mut station).len(), 2);
+            let out = [&HOST[..], &STA.0, &[8, 0], b"out"].concat();
+            station.send(&out).unwrap();
+        }
+        assert_eq!(station.chip.transport.strangers, 20);
+    }
+
+    /// With WPA2 anybody can talk about the order of frames.
+    #[test]
+    fn forged_order() {
+        let mut ap = FakeAp::new(MASTER);
+        ap.full_offer = true;
+        let mut station = join_with(ap, Offer::FULL).unwrap();
+        station.chip.transport.sequence = Some(100);
+        let open = |ap: &mut FakeAp, start: u16| {
+            let [a, b] = (start << 4).to_le_bytes();
+            ap.management(FC_ACTION, &[3, 0, 1, 3, 0x10, 0, 0, a, b]);
+        };
+        open(&mut station.chip.transport, 100);
+        for n in 0..40u16 {
+            let ap = &mut station.chip.transport;
+            let to = (100 + n * 97) % 4096;
+            match n % 4 {
+                0 => open(ap, to),
+                1 | 2 => {
+                    let mut h = header([FC_DATA | QOS, FROM_DS], STA, AP, Mac(HOST));
+                    h[1] |= if n % 4 == 1 { PROTECTED } else { 0 };
+                    h[22..].copy_from_slice(&(to << 4).to_le_bytes());
+                    h.extend([0, 0]);
+                    h.extend([0x20; 40]);
+                    ap.transmit(&h);
+                }
+                _ => {
+                    let mut request = vec![FC_BLOCK_ACK_REQUEST, 0, 0, 0];
+                    request.extend(STA.0);
+                    request.extend(AP.0);
+                    request.extend([4, 0]);
+                    request.extend((to << 4).to_le_bytes());
+                    ap.transmit(&request);
+                }
+            }
+            ap.deliver(false, &[n as u8]);
+            let got = everything(&mut station);
+            assert_eq!(got.len(), 1, "after {n}");
+            assert_eq!(got[0][14..], [n as u8]);
+        }
+    }
+
+    /// Ways to smuggle frames in (CVE-2020-24586 to 24588 and 26139 to
+    /// 26147).
+    #[test]
+    fn frag_attacks() {
+        let mut ap = FakeAp::new(MASTER);
+        ap.full_offer = true;
+        let mut station = join_with(ap, Offer::FULL).unwrap();
+        let evil = [&SNAP[..], &[0x08, 0x00], b"evil"].concat();
+        let all = Mac([0xff; 6]);
+        let mut frames = Vec::new();
+        for to in [STA, all] {
+            for kind in [FC_DATA, FC_DATA | QOS] {
+                for flags in [0, MORE_FRAGMENTS, RETRY] {
+                    for fragment in [0u8, 1, 2] {
+                        for aggregate in [0u8, 0x80] {
+                            let mut h = header([kind, FROM_DS | flags], to, AP, Mac(HOST));
+                            h[22] |= fragment;
+                            if kind & QOS != 0 {
+                                h.extend([aggregate, 0]);
+                            }
+                            // In the clear; as an aggregate that begins like
+                            // a handshake message; and as its own part.
+                            frames.push([&h[..], &evil].concat());
+                            let mut mixed = h.clone();
+                            mixed.extend(SNAP);
+                            mixed.extend(ETHERTYPE_EAPOL.to_be_bytes());
+                            mixed.extend([0, 0, 0, 0, 0, evil.len() as u8]);
+                            mixed.extend(&evil);
+                            frames.push(mixed);
+                            let mut part = h.clone();
+                            part.extend(STA.0);
+                            part.extend(HOST);
+                            part.extend([0, evil.len() as u8]);
+                            part.extend(&evil);
+                            frames.push(part);
+                        }
+                    }
+                }
+            }
+        }
+        let ap = &mut station.chip.transport;
+        for frame in &frames {
+            ap.transmit(frame);
+            // The same, claiming to be encrypted.
+            let mut claimed = frame.clone();
+            claimed[1] |= PROTECTED;
+            ap.transmit(&claimed);
+        }
+        // Genuine fragments were never agreed on either.
+        for (n, flags) in [(0u8, MORE_FRAGMENTS), (1, 0)] {
+            let mut h = header([FC_DATA, FROM_DS | flags], STA, AP, Mac(HOST));
+            h[22] |= n;
+            let key = &mut ap.keys.as_mut().unwrap().0;
+            let frame = key.protect(&h, &evil).unwrap();
+            ap.transmit(&frame);
+        }
+        // The key that everybody has, for a frame to us alone.
+        let h = header([FC_DATA, FROM_DS], STA, AP, Mac(HOST));
+        let frame = ap.group.protect(&h, &evil).unwrap();
+        ap.transmit(&frame);
+        // The switch that turns a frame into an aggregate.
+        ap.deliver(false, b"\x45\x00 looks like a part");
+        let mut flipped = ap.air.pop_back().unwrap();
+        let qos = 4 + 8 + 40 + 24;
+        flipped[qos] ^= 0x80;
+        ap.air.push_back(flipped);
+        assert!(everything(&mut station).is_empty());
+        assert_eq!(station.counters().received, 0);
+        // And it still works.
+        station.chip.transport.deliver(false, b"fine");
+        assert_eq!(everything(&mut station).len(), 1);
+    }
+
+    /// Damaged copies of genuine frames. Nothing may come out that was not
+    /// sent, or come out twice.
+    #[test]
+    fn damaged_frames() {
+        for sae in [false, true] {
+            let mut station = match sae {
+                true => join_sae(false, b"password", |_| {}).unwrap(),
+                false => {
+                    let mut ap = FakeAp::new(MASTER);
+                    ap.full_offer = true;
+                    join_with(ap, Offer::FULL).unwrap()
+                }
+            };
+            station.chip.transport.sequence = Some(0);
+            let mut dice = Dice(0x9271);
+            let mut seen = std::collections::HashSet::new();
+            let mut ends = 0;
+            for round in 0u32..1500 {
+                let ap = &mut station.chip.transport;
+                ap.actions.clear();
+                let text = format!("genuine {round}");
+                let group = dice.below(3) == 0;
+                // The layers below have tests of their own.
+                const OUTSIDE: usize = 4 + 8 + 40;
+                let genuine = recorded(ap, |ap| match round % 50 {
+                    0 => {
+                        let key = [round as u8; 16];
+                        let message = ap.auth.group(2, key);
+                        ap.eapol(&message);
+                    }
+                    1 => ap.management(FC_ACTION, &[3, 0, 1, 3, 0x10, 0, 0, 0, 0]),
+                    _ => ap.deliver(group, text.as_bytes()),
+                });
+                let inside = genuine[OUTSIDE..genuine.len() - 4].to_vec();
+                let wrap = |inside: &[u8]| {
+                    let mut out = genuine[..OUTSIDE].to_vec();
+                    out.extend(inside);
+                    out.extend([0; 4]);
+                    let len = out.len() as u16;
+                    out[..2].copy_from_slice(&(len - 4).to_le_bytes());
+                    out[6..8].copy_from_slice(&(len - 12).to_be_bytes());
+                    out[20..22].copy_from_slice(&(len - 52).to_be_bytes());
+                    out
+                };
+                for _ in 0..40 {
+                    let bad = wrap(&dice.damage(&inside));
+                    station.chip.transport.air.push_back(bad);
+                }
+                station.chip.transport.air.push_back(genuine);
+                while !station.chip.transport.air.is_empty() {
+                    match station.step(Instant::now(), None) {
+                        Ok(()) => {}
+                        // With WPA2 a forged goodbye works, as everywhere.
+                        Err(StationError::Disconnected { .. }) => ends += 1,
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+                while let Some(frame) = station.inbox.pop_front() {
+                    assert!(frame[14..].starts_with(b"genuine "), "{frame:02x?}");
+                    assert!(seen.insert(frame[14..].to_vec()), "twice: {frame:02x?}");
+                }
+            }
+            println!("{} of 1440, {ends} goodbyes", seen.len());
+            // The sequence number is not covered by the code, so somebody who
+            // stands in between and is faster can still cause gaps.
+            assert!(seen.len() > 900);
+        }
+    }
+
+    /// The same while joining. It may fail, but in order, and what comes out
+    /// of it must be a real connection.
+    #[test]
+    fn damaged_handshakes() {
+        let mut joined = 0;
+        for n in 0..60 {
+            let station = match n % 3 {
+                0 => {
+                    let mut ap = FakeAp::new(MASTER);
+                    ap.full_offer = true;
+                    ap.noise = Some(Dice(n * 7919 + 1));
+                    join_with(ap, Offer::FULL)
+                }
+                kind => join_sae(kind == 1, b"password", |ap| {
+                    ap.noise = Some(Dice(n * 7919 + 1))
+                }),
+            };
+            let Ok(mut station) = station else { continue };
+            joined += 1;
+            let ap = &mut station.chip.transport;
+            ap.noise = None;
+            ap.sequence = Some(0);
+            ap.deliver(false, b"genuine");
+            let got = everything(&mut station);
+            assert!(got.iter().all(|f| f.ends_with(b"genuine")));
+        }
+        println!("{joined} of 60 joined");
+        assert!(joined > 20);
     }
 }
