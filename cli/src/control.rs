@@ -247,8 +247,23 @@ pub fn disconnect() -> Result<bool, Error> {
 /// What the service is doing, and the names of the known networks.
 pub fn summary() -> (Result<String, String>, Vec<String>) {
     let mut known = Vec::new();
-    let answer = ask(Kind::Status, &[], |(_, ssid)| known.push(readable(&ssid)));
+    let answer = ask(Kind::Status, &[], |(kind, ssid)| {
+        if kind == Kind::Network {
+            known.push(readable(&ssid));
+        }
+    });
     (answer, known)
+}
+
+/// Strength of the lock and name of the network that is joined.
+pub fn joined() -> Result<Option<(u8, Vec<u8>)>, String> {
+    let mut joined = None;
+    ask(Kind::Status, &[], |(kind, data)| {
+        if kind == Kind::Joined {
+            joined = data.split_first().map(|(s, ssid)| (*s, ssid.to_vec()));
+        }
+    })?;
+    Ok(joined)
 }
 
 pub fn status() -> Result<bool, Error> {
@@ -262,7 +277,12 @@ pub fn status() -> Result<bool, Error> {
 
 pub fn forget() -> Result<bool, Error> {
     let mut known = Vec::new();
-    if let Err(e) = ask(Kind::Status, &[], |(_, ssid)| known.push(ssid)) {
+    let answer = ask(Kind::Status, &[], |(kind, ssid)| {
+        if kind == Kind::Network {
+            known.push(ssid);
+        }
+    });
+    if let Err(e) = answer {
         return tell(Err(e));
     }
     if known.is_empty() {

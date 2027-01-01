@@ -20,6 +20,8 @@ mod online;
 mod secret;
 #[cfg(target_os = "macos")]
 mod service;
+#[cfg(target_os = "macos")]
+mod share;
 #[cfg(not(target_os = "macos"))]
 mod speed;
 #[cfg(unix)]
@@ -47,6 +49,7 @@ const USAGE: &str = "Kullanım:
   ar9271 disconnect   bağlantıyı keser
   ar9271 status       bağlı mı, hangi ağa
   ar9271 forget       kayıtlı bir ağı siler
+  ar9271 share        bağlı olunan ağın parolasını ve karekodunu gösterir
   ar9271 install      kurar ya da günceller: açılışta kendiliğinden bağlanır
   ar9271 update       yeni sürüm varsa indirir ve kurar
   ar9271 rollback     önceki sürüme döner
@@ -73,6 +76,7 @@ fn main() -> ExitCode {
         ["survey"] => return online::survey(),
         ["install-root"] => return service::install_root(),
         ["uninstall-root"] => return service::uninstall_root(),
+        ["password-root"] => return service::password_root(),
         ["icon"] => return icon::run(),
         ["rollback-root"] => return service::rollback_root(),
         _ => {}
@@ -103,6 +107,8 @@ fn main() -> ExitCode {
             ["disconnect"] => (control::disconnect, false),
             #[cfg(target_os = "macos")]
             ["status"] => (control::status, false),
+            #[cfg(target_os = "macos")]
+            ["share"] => (share::show, false),
             #[cfg(target_os = "macos")]
             ["forget"] => (control::forget, false),
             #[cfg(target_os = "macos")]

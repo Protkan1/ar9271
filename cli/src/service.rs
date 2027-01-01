@@ -50,8 +50,8 @@ const MAX_LOG: u64 = 1_000_000;
 const LOG_LINES: usize = 40;
 const LOG_CHECK: Duration = Duration::from_secs(60);
 const NETWORKS: &str = "/Library/Application Support/ar9271.networks";
-/// Passwords of the WPA3 networks among them. Apart, so that an earlier
-/// version can still read the other file.
+/// Passwords of the networks among them; WPA3 needs them. Apart, so that an
+/// earlier version can still read the other file.
 const PASSWORDS: &str = "/Library/Application Support/ar9271.passwords";
 /// Stands there in place of a key.
 const SEE_PASSWORDS: [u8; 32] = [0; 32];
@@ -275,6 +275,20 @@ pub fn uninstall_root() -> ExitCode {
     }))
 }
 
+/// Hands the secret of the network that is joined, and no other, to whoever
+/// could become root. The socket is not enough for that, since any program
+/// of an administrator can open it.
+pub fn password_root() -> ExitCode {
+    report(require_root().and_then(|()| {
+        let mut stream = from_stdin()?;
+        let joined = control::joined().map_err(io::Error::other)?;
+        let (_, ssid) = joined.ok_or_else(|| io::Error::other("bağlı bir ağ yok"))?;
+        let known = load()?.into_iter().find(|n| n.ssid == ssid);
+        let known = known.ok_or_else(|| io::Error::other("bu ağ kayıtlı değil"))?;
+        write_record(&mut stream, Kind::Network, &known.to_bytes())
+    }))
+}
+
 fn set_up() -> io::Result<()> {
     if !Path::new(DIRECTORY).exists() {
         fs::create_dir(DIRECTORY)?;
@@ -429,15 +443,15 @@ fn save(networks: &[Secret]) -> io::Result<()> {
     for network in networks {
         let key = match &network.lock {
             Lock::Open => continue,
-            Lock::Wpa2(key) => &**key,
-            Lock::Wpa3(password) => {
-                for part in [&network.ssid, &**password] {
-                    passwords.push(part.len() as u8);
-                    passwords.extend(part);
-                }
-                &SEE_PASSWORDS
-            }
+            Lock::Wpa2(key, _) => &**key,
+            Lock::Wpa3(_) => &SEE_PASSWORDS,
         };
+        if let Some(password) = network.lock.password() {
+            for part in [&network.ssid, password] {
+                passwords.push(part.len() as u8);
+                passwords.extend(part);
+            }
+        }
         data.push((key.len() + network.ssid.len()) as u8);
         data.extend(key);
         data.extend(&network.ssid);
@@ -473,9 +487,10 @@ fn parse_saved(network: &[u8], passwords: &[u8]) -> Option<Secret> {
     if !(1..=32).contains(&ssid.len()) {
         return None;
     }
+    let password = find_password(passwords, ssid).map(|p| p.to_vec().into());
     let lock = match *key {
-        SEE_PASSWORDS => Lock::Wpa3(find_password(passwords, ssid)?.to_vec().into()),
-        key => Lock::Wpa2(key.into()),
+        SEE_PASSWORDS => Lock::Wpa3(password?),
+        key => Lock::Wpa2(key.into(), password),
     };
     Some(Secret {
         lock,
@@ -556,6 +571,28 @@ impl State {
     fn is_imitation(&self, network: &Secret) -> bool {
         let mut known = self.networks.iter();
         known.any(|n| n.ssid == network.ssid && network.lock.is_weaker_than(&n.lock))
+    }
+
+    /// Strength of the lock and name of the network that is joined.
+    fn joined(&self) -> Option<(u8, Vec<u8>)> {
+        let network = self
+            .networks
+            .iter()
+            .find(|n| Some(&n.ssid) == self.joined.as_ref())?;
+        Some((network.lock.strength(), network.ssid.clone()))
+    }
+
+    /// Takes the password of the network that is joined, if it makes the key
+    /// that is in use. `None` if it is about something else.
+    fn learn(&mut self, network: &Secret) -> Option<io::Result<()>> {
+        let joined = self.joined.as_ref() == Some(&network.ssid);
+        let mut known = self.networks.iter_mut();
+        let known = known.find(|n| joined && n.ssid == network.ssid)?;
+        if !known.lock.same_key(&network.lock) || network.lock.password().is_none() {
+            return None;
+        }
+        known.lock = network.lock.clone();
+        Some(save(&self.networks))
     }
 
     fn remember(&mut self, network: Secret) -> io::Result<()> {
@@ -674,7 +711,7 @@ impl Service {
         let network = network.ok_or(io::ErrorKind::InvalidData)?;
         let mac: Vec<_> = mac.iter().map(|b| format!("{b:02x}")).collect();
         let mac = parse_mac(&mac.join(":")).ok_or(io::ErrorKind::InvalidData)?;
-        write_record(&mut stream, Kind::Network, &network.to_bytes())?;
+        write_record(&mut stream, Kind::Network, &network.for_driver().to_bytes())?;
         let writer = Arc::new(Mutex::new(stream.try_clone()?));
         self.change(|s| s.to_driver = Some(writer.clone()));
         relay(stream.try_clone()?, &writer, &mac, |kind, data| {
@@ -726,6 +763,9 @@ impl Service {
                 for ssid in known {
                     write_record(stream, Kind::Network, &ssid)?;
                 }
+                if let Some((lock, ssid)) = self.lock().joined() {
+                    write_record(stream, Kind::Joined, &[&[lock], &ssid[..]].concat())?;
+                }
                 Ok(self.status())
             }
             Kind::Scan => self.look().and_then(|list| {
@@ -755,11 +795,20 @@ impl Service {
             }
             Kind::Network => Secret::parse(&Zeroizing::new(data))
                 .ok_or("geçersiz ağ".into())
-                .and_then(|n| match self.lock().is_imitation(&n) {
-                    true => Err(IMITATION.into()),
-                    false => Ok(n),
-                })
-                .and_then(|n| self.join(n)),
+                .and_then(|n| {
+                    let learnt = {
+                        let mut state = self.lock();
+                        if state.is_imitation(&n) {
+                            return Err(IMITATION.into());
+                        }
+                        state.learn(&n)
+                    };
+                    match learnt {
+                        Some(Ok(())) => Ok("Zaten bağlı, parola kaydedildi.".into()),
+                        Some(Err(e)) => Err(format!("parola kaydedilemedi: {e}")),
+                        None => self.join(n),
+                    }
+                }),
             Kind::Forget => {
                 let mut state = self.lock();
                 let before = state.networks.clone();
@@ -1025,6 +1074,11 @@ mod tests {
         let passwords = b"\x04cafe\x09password1\x04home\x09password2";
         let networks = parse_networks(&data, passwords).unwrap();
         assert!(networks[1].lock == Lock::Wpa3(b"password2".to_vec().into()));
+        assert!(networks[0].lock.password().is_none());
+        // The first one is, by chance, in the other file as well.
+        let both = [b"\x01\x01\x08password", &passwords[..]].concat();
+        let networks = parse_networks(&data, &both).unwrap();
+        assert!(networks[0].lock.password() == Some(b"password"));
         for len in 0..passwords.len() {
             let left = parse_networks(&data, &passwords[..len]).unwrap();
             assert_eq!(left.len(), 1);
